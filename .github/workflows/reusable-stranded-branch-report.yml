@@ -152,8 +152,11 @@ jobs:
 
           # Reuse one open issue, so a weekly run never opens a second copy.
           # The jq filter reads the title from the environment, so a quote in
-          # the title cannot break the filter.
-          number="$(gh issue list --state open --search "${TITLE} in:title" --limit 100 \
+          # the title cannot break the filter. The list does not use search,
+          # because search reads the parentheses in a title as query syntax and
+          # finds no match. A limit of 1000 is above the open issue count of
+          # each consumer.
+          number="$(gh issue list --state open --limit 1000 \
             --json number,title --jq 'map(select(.title == env.TITLE)) | .[0].number // empty')"
 
           if [ "${FOUND}" = "true" ]; then
