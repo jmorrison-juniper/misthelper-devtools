@@ -223,6 +223,17 @@ markdown-link-check --exclude 'documentation/wiki/**'
 markdown-link-check documentation
 ```
 
+## Upgrade from release 0.6.4 to release 0.6.5
+
+Release 0.6.5 makes the stranded-branch report find its open tracking issue by
+exact title. Release 0.6.4 used a title search. The search did not find titles
+that contain parentheses. Each weekly run then opened a new tracking issue.
+
+No commands, hook IDs, or caller permissions change. Update each workflow and
+action pin with its `v0.6.5` comment, the pre-commit `rev:`, and each
+`requirements-dev.txt` pin. Close each duplicate tracking issue that a run
+opened with release 0.6.4.
+
 ## Upgrade from release 0.6.3 to release 0.6.4
 
 Release 0.6.4 makes the prompt audit follow calls through constructed objects
@@ -398,7 +409,7 @@ the repository. To use these hooks, add this repository to
 ```yaml
 repos:
   - repo: https://github.com/jmorrison-juniper/misthelper-devtools
-    rev: v0.6.4
+    rev: v0.6.5
     hooks:
       - id: ste-linter
         args: [--config, .ste-linter.toml, --min-score, "80"]
@@ -433,7 +444,7 @@ job name and check name:
 ```yaml
 steps:
   - uses: actions/checkout@v7
-  - uses: jmorrison-juniper/misthelper-devtools/.github/actions/mermaid-lint@<commit-sha> # v0.6.4
+  - uses: jmorrison-juniper/misthelper-devtools/.github/actions/mermaid-lint@<commit-sha> # v0.6.5
     with:
       docs-dir: documentation
       extra-files: README.md
@@ -461,7 +472,7 @@ jobs:
     permissions:
       contents: read
       packages: write
-    uses: jmorrison-juniper/misthelper-devtools/.github/workflows/reusable-container-image.yml@<commit-sha> # v0.6.4
+    uses: jmorrison-juniper/misthelper-devtools/.github/workflows/reusable-container-image.yml@<commit-sha> # v0.6.5
 ```
 
 To upgrade a consumer, read the release notes, then change the SHA and the
