@@ -175,6 +175,15 @@ class TestQualityGateIssues:
         """A pull request run changes no issue unless the caller asks for that."""
         assert input_default(gate_workflow, "scope") == "main"
 
+    def test_the_hold_label_input_defaults_to_hold(self, gate_workflow: dict[str, Any]) -> None:
+        """A repository keeps an issue open with the default hold label, without a setting."""
+        assert input_default(gate_workflow, "hold-label") == "hold"  # The default name of the hold label
+
+    def test_a_held_issue_is_kept_before_any_close(self, gate_workflow: dict[str, Any]) -> None:
+        """The hold check runs before the close call, or a held issue closes."""
+        script = job_script(gate_workflow, self.JOB)  # Join the run scripts of the sync job
+        assert script.index('"${issue_held}" = "true"') < script.index("gh issue close")  # The hold check comes first
+
     def test_an_issue_fault_keeps_a_green_run_green(self, gate_workflow: dict[str, Any]) -> None:
         """An issue API fault must not fail the gate run."""
         job = gate_workflow["jobs"][self.JOB]

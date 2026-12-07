@@ -223,6 +223,14 @@ markdown-link-check --exclude 'documentation/wiki/**'
 markdown-link-check documentation
 ```
 
+## Upgrade from release 0.6.5 to release 0.6.6
+
+Release 0.6.6 adds the `hold-label` input to `reusable-quality-gate-issues.yml`. The default name is `hold`. An open gate issue with the hold label stays open on every run. An issue without the label keeps the current close rule.
+
+No command, hook ID, or caller permission changes. A caller that does not use the hold label keeps its current behavior after the pin changes.
+
+To use the hold, create the label in the repository. Then update the workflow pin with its `v0.6.6` comment. Add the label to each issue that must stay open. Remove the label to let the sync close the issue again.
+
 ## Upgrade from release 0.6.4 to release 0.6.5
 
 Release 0.6.5 makes the stranded-branch report find its open tracking issue by
@@ -431,7 +439,7 @@ file holds a full caller example and the permissions that the caller must give.
 | - | - |
 | `reusable-container-image.yml` | Builds a multi-arch image with Buildx and can push it to GHCR. The caller gives the tag rules. |
 | `reusable-codeql.yml` | Runs one CodeQL analysis for each language of the caller and uploads the alerts to code scanning. |
-| `reusable-quality-gate-issues.yml` | Opens one issue for each failed gate and closes it after the gate passes. |
+| `reusable-quality-gate-issues.yml` | Opens one issue for each failed gate and closes it after the gate passes. An open issue with the hold label stays open. |
 | `reusable-auto-merge.yml` | Enables auto-merge for a labeled pull request. After the merge, it starts the main workflows that the merge did not start. With `report-orphaned-push`, it writes a notice on a merged pull request when a later push adds a commit to its branch. |
 | `reusable-close-linked-issues.yml` | Closes each issue that a merged pull request links. A sweep finds the auto-merged pull requests. |
 | `reusable-stranded-branch-report.yml` | Runs `stranded-branch-report` and keeps one issue with each branch that holds work with no pull request. It closes the issue after a pull request holds every branch. |

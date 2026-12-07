@@ -24,6 +24,10 @@
 #         request run changes nothing. This is the default.
 #   all   A pull request run also opens an issue. The title of that issue names
 #         the pull request, and only a run of that pull request closes it.
+#
+# Hold:
+#   An open issue that carries the hold-label name stays open on every run. The
+#   default name is hold. An empty hold-label input disables the hold.
 # ================================================================
 name: Quality gate issues (reusable)
 
@@ -49,6 +53,11 @@ on:
         required: false
         default: bug,ci,quality-gate
         type: string
+      hold-label:  # Input that names the label that keeps an open gate issue open
+        description: An open issue with this label stays open on every run. An empty value disables the hold.  # Text that callers read
+        required: false  # Callers may omit the input
+        default: hold  # Name of the hold label when the caller sets no value
+        type: string  # The name is plain text
       dry-run:
         description: Log each change and make no change.
         required: false
@@ -81,6 +90,7 @@ jobs:
       SCOPE: ${{ inputs.scope }}
       DEFAULT_BRANCH: ${{ inputs.default-branch }}
       LABELS: ${{ inputs.labels }}
+      HOLD_LABEL: ${{ inputs.hold-label }}  # Name of the label that keeps an open gate issue open
       DRY_RUN: ${{ inputs.dry-run }}
       EVENT_NAME: ${{ github.event_name }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -181,25 +191,27 @@ jobs:
             local gate="$1"
             local mode="$2"
             local found
-            if ! found="$(gh issue list --state open --search "in:title quality-gate ${gate} failed" --limit 100 --json number,title)"; then
+            if ! found="$(gh issue list --state open --search "in:title quality-gate ${gate} failed" --limit 100 --json number,title,labels)"; then # Read the labels too, so the hold check can see them
               echo "::warning::The issue search for gate ${gate} failed." >&2
               return 1
             fi
             # The dollar names in the program are jq variables, not shell
             # variables, so the program stays in single quotes.
+            # The hold name is passed in lowercase, so the label check ignores case.
             # shellcheck disable=SC2016
             jq -r \
               --arg a "CI: quality-gate \`${gate}\` failed" \
               --arg b "CI: quality-gate ${gate} failed" \
               --arg s "${suffix}" \
               --arg mode "${mode}" \
+              --arg hold "${HOLD_LABEL,,}" \
               '.[]
                 | select(
                     ($mode == "exact" and (.title == ($a + $s) or .title == ($b + $s)))
                     or ($mode == "any" and (.title == $a or .title == $b
                       or (.title | startswith($a + " (PR #")) or (.title | startswith($b + " (PR #"))))
                   )
-                | "\(.number)\t\(.title)"' <<< "${found}"
+                | "\(.number)\t\(.title)\t\(($hold != "") and (.labels | any(.name | ascii_downcase == $hold)))"' <<< "${found}" # Third field is true when the issue carries the hold label
           }
 
           opened=0
@@ -252,9 +264,14 @@ jobs:
               errors=$((errors + 1))
               continue
             fi
-            while IFS=$'\t' read -r -u 4 number issue_title; do
+            while IFS=$'\t' read -r -u 4 number issue_title issue_held; do # The third field is true when the issue carries the hold label
               if [ -z "${number}" ]; then
                 continue
+              fi
+              # A held issue stays open on every run. The owner closes it after review.
+              if [ "${issue_held}" = "true" ]; then # Keep an issue that carries the hold label open
+                echo "Kept issue #${number} open. It carries the hold label ${HOLD_LABEL}." # Log the hold so the run shows the decision
+                continue # Skip the close call for this issue
               fi
               # A run on the default branch speaks for that branch only. An
               # issue that names an open pull request belongs to that pull
