@@ -92,7 +92,8 @@ def test_the_network_read_compares_the_remote_copy(tmp_path: Path, monkeypatch: 
     def fake_get(url: str, timeout: int) -> _Response:
         seen.append(url)
         assert timeout > 0
-        return _Response(200, CANONICAL.read_bytes())
+        # The raw host serves the LF blob, while a Windows checkout holds CRLF.
+        return _Response(200, CANONICAL.read_text(encoding="utf-8").encode("utf-8"))
 
     monkeypatch.setattr(module.requests, "get", fake_get)
     root = _consumer(tmp_path, CANONICAL.read_text(encoding="utf-8"))

@@ -192,7 +192,8 @@ def test_each_implicit_dictionary_lookup_tier(
 ) -> None:
     """With no explicit path, the first implicit location that exists wins."""
     _isolate_dictionary_env(monkeypatch, tmp_path)  # Start from an empty set of locations.
-    candidates = ["data/ste_dictionary.json", *user_dictionary_paths()]  # The implicit lookup order.
+    repository_tier = str(pathlib.Path("data", "ste_dictionary.json"))  # Build the tier with the native separator.
+    candidates = [repository_tier, *user_dictionary_paths()]  # The implicit lookup order.
     for candidate in candidates[first_existing:]:  # Create this tier and each lower tier.
         path = pathlib.Path(candidate)  # Build the path of the tier.
         path.parent.mkdir(parents=True, exist_ok=True)  # Create the folder of the tier.
