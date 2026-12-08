@@ -21,6 +21,12 @@ so they also hold a rule that a dry run cannot reach.
 
 from __future__ import annotations
 
+import json
+import os
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -194,6 +200,199 @@ class TestQualityGateIssues:
         """The job writes issues and reads pull requests, and it needs nothing more."""
         permissions = gate_workflow["jobs"][self.JOB]["permissions"]
         assert permissions == {"issues": "write", "pull-requests": "read"}
+
+
+GH_STUB = """#!/usr/bin/env bash
+echo "CALL $*" >> "${HOLD_CALL_LOG}"
+case "$1 $2" in
+  "issue list") cat "${HOLD_ISSUE_LIST}" ;;
+  "pr view") echo "${HOLD_PR_STATE}" ;;
+  "issue create") echo "https://example.invalid/issues/1" ;;
+esac
+"""
+PASSING = '{"pytest":{"result":"success"}}'
+FAILING = '{"pytest":{"result":"failure"}}'
+PULL_REQUEST_TITLE = "CI: quality-gate `pytest` failed (PR #12)"
+MAIN_TITLE = "CI: quality-gate `pytest` failed"
+BASH = shutil.which("bash")  # Resolve the path, because Windows starts a System32 bash before PATH
+JQ = shutil.which("jq")
+MAIN_RUN_ENV = {
+    "GITHUB_REF": "refs/heads/main",
+    "GITHUB_SHA": "0123456789abcdef0123456789abcdef01234567",
+    "SCOPE": "main",
+    "DEFAULT_BRANCH": "main",
+    "LABELS": "bug,ci,quality-gate",
+    "HOLD_LABEL": "hold",
+    "DRY_RUN": "false",
+    "EVENT_NAME": "push",
+    "PR_NUMBER": "",
+    "PR_TITLE": "",
+    "HEAD_REF": "main",
+    "RUN_URL": "https://example.invalid/actions/runs/1",
+}
+PULL_REQUEST_RUN_ENV = {
+    "GITHUB_REF": "refs/pull/12/merge",
+    "SCOPE": "all",
+    "EVENT_NAME": "pull_request",
+    "PR_NUMBER": "12",
+    "PR_TITLE": "fix: stabilize the show-command test",
+    "HEAD_REF": "fix/9-show-command-timing",
+}
+
+
+@dataclass
+class HoldCase:
+    """One run of the sync script, with its inputs and the calls that it must make."""
+
+    closes: int
+    creates: int
+    log: str = ""
+    env: dict[str, str] = field(default_factory=dict)
+    results: str = PASSING
+    issues: list[dict[str, Any]] = field(default_factory=list)
+    pr_state: str = "MERGED"
+
+
+def hold_issue(number: int, title: str, labels: list[str]) -> dict[str, Any]:
+    """Build one open issue in the shape that gh issue list returns."""
+    return {"number": number, "title": title, "labels": [{"name": name} for name in labels]}
+
+
+HOLD_CASES = [
+    pytest.param(
+        HoldCase(
+            closes=0,
+            creates=0,
+            log="Kept issue #15 open. It carries the hold label hold.",
+            issues=[hold_issue(15, PULL_REQUEST_TITLE, ["hold"])],
+        ),
+        id="held issue stays open on a main run",
+    ),
+    pytest.param(
+        HoldCase(
+            closes=0,
+            creates=0,
+            log="Kept issue #15 open. It carries the hold label hold.",
+            env=PULL_REQUEST_RUN_ENV,
+            pr_state="OPEN",
+            issues=[hold_issue(15, PULL_REQUEST_TITLE, ["hold"])],
+        ),
+        id="held issue stays open on a pull request run",
+    ),
+    pytest.param(
+        HoldCase(
+            closes=0, creates=0, log="Kept issue #15 open.", issues=[hold_issue(15, PULL_REQUEST_TITLE, ["Hold"])]
+        ),
+        id="label match ignores case",
+    ),
+    pytest.param(
+        HoldCase(
+            closes=0,
+            creates=0,
+            log="Kept issue #15 open. It carries the hold label keep-open.",
+            env={"HOLD_LABEL": "keep-open"},
+            issues=[hold_issue(15, PULL_REQUEST_TITLE, ["keep-open"])],
+        ),
+        id="repository name keeps a labeled issue open",
+    ),
+    pytest.param(
+        HoldCase(
+            closes=1,
+            creates=0,
+            log="Closed issue #15.",
+            env={"HOLD_LABEL": "keep-open"},
+            issues=[hold_issue(15, PULL_REQUEST_TITLE, ["hold"])],
+        ),
+        id="repository name replaces the default name",
+    ),
+    pytest.param(
+        HoldCase(
+            closes=1,
+            creates=0,
+            log="Closed issue #15.",
+            env={"HOLD_LABEL": ""},
+            issues=[hold_issue(15, PULL_REQUEST_TITLE, ["hold"])],
+        ),
+        id="empty name disables the hold",
+    ),
+    pytest.param(
+        HoldCase(closes=1, creates=0, log="Closed issue #15.", issues=[hold_issue(15, PULL_REQUEST_TITLE, [])]),
+        id="unheld issue of a merged pull request closes",
+    ),
+    pytest.param(
+        HoldCase(
+            closes=0,
+            creates=0,
+            log="Kept issue #15 open. Pull request #12 is still open.",
+            pr_state="OPEN",
+            issues=[hold_issue(15, PULL_REQUEST_TITLE, [])],
+        ),
+        id="unheld issue of an open pull request stays open",
+    ),
+    pytest.param(
+        HoldCase(
+            closes=0,
+            creates=0,
+            log="Issue #16 is open already.",
+            results=FAILING,
+            issues=[hold_issue(16, MAIN_TITLE, ["hold"])],
+        ),
+        id="failing gate with a held issue opens no new issue",
+    ),
+    pytest.param(
+        HoldCase(closes=0, creates=0, pr_state="CLOSED", issues=[]),
+        id="held issue that a person closed is not touched",
+    ),
+]
+
+
+def run_sync_script(script: str, tmp_path: Path, case: HoldCase) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    """Run the sync script under bash with a stub gh command, and return its output and its gh calls."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "gh"
+    stub.write_text(GH_STUB, encoding="utf-8")
+    stub.chmod(0o755)
+    issues = tmp_path / "issues.json"
+    issues.write_text(json.dumps(case.issues), encoding="utf-8")
+    calls = tmp_path / "calls.log"
+    calls.write_text("", encoding="utf-8")
+    script_path = tmp_path / "sync.sh"
+    script_path.write_text(script, encoding="utf-8")
+    env = {
+        **os.environ,
+        **MAIN_RUN_ENV,
+        **case.env,
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "RESULTS": case.results,
+        "HOLD_ISSUE_LIST": str(issues),
+        "HOLD_PR_STATE": case.pr_state,
+        "HOLD_CALL_LOG": str(calls),
+        "GITHUB_STEP_SUMMARY": str(tmp_path / "summary.md"),
+    }
+    completed = subprocess.run(
+        [BASH, script_path.as_posix()], env=env, capture_output=True, text=True, timeout=60, check=False
+    )
+    return completed, calls.read_text(encoding="utf-8").splitlines()
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or BASH is None or JQ is None,
+    reason="The sync script needs bash 4 and jq, so this check runs on Linux only.",
+)
+class TestQualityGateHoldBehavior:
+    """The sync script keeps a held issue open, and it applies the close rule to every other issue."""
+
+    JOB = "sync-issues"
+
+    @pytest.mark.parametrize("case", HOLD_CASES)
+    def test_the_hold_decides_each_run(self, gate_workflow: dict[str, Any], tmp_path: Path, case: HoldCase) -> None:
+        """Each run makes the close and create calls that the hold rules require."""
+        completed, calls = run_sync_script(job_script(gate_workflow, self.JOB), tmp_path, case)
+        assert completed.returncode == 0, completed.stderr
+        assert sum(call.startswith("CALL issue close ") for call in calls) == case.closes
+        assert sum(call.startswith("CALL issue create ") for call in calls) == case.creates
+        assert case.log in completed.stdout
 
 
 class TestAutoMerge:
