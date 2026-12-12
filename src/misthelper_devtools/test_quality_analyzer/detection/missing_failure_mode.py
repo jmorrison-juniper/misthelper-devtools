@@ -28,6 +28,9 @@ from misthelper_devtools.test_quality_analyzer.detection import (  # Registry + 
     Finding,
     Severity,
 )
+from misthelper_devtools.test_quality_analyzer.detection.source_modules import (  # Resolve module sources.
+    repository_module_path,
+)
 
 _LOGGER = logging.getLogger(__name__)  # Module-scoped logger.
 
@@ -303,7 +306,7 @@ class FailureModeApplicabilityInferer:
 
     def _risk_from_import_from(self, node: ast.ImportFrom) -> FailureModeRisk:
         risk = FailureModeRisk()  # Accumulate risk for one import statement.
-        module_path = self._module_path(node.module or "")  # Resolve only repository source modules.
+        module_path = repository_module_path(self._root, node.module)  # Resolve only repository source modules.
         module_source = self._source_tree(module_path)  # Parse the module once when it exists.
         if module_source is None:  # Third-party imports do not describe the source under test.
             return risk  # Keep external test helpers outside scope.
@@ -315,7 +318,7 @@ class FailureModeApplicabilityInferer:
     def _risk_from_import(self, node: ast.Import) -> FailureModeRisk:
         risk = FailureModeRisk()  # Accumulate risk for one module import statement.
         for alias in node.names:  # One import statement can import several modules.
-            module_path = self._module_path(alias.name)  # Resolve only repository source modules.
+            module_path = repository_module_path(self._root, alias.name)  # Resolve only repository source modules.
             alias_name = alias.asname or alias.name.split(".")[-1]  # Tests call this module name.
             self._merge(risk, self._risk_from_module_alias(module_path, alias_name))  # Inspect called symbols.
         return risk  # Return merged risk for the statement.
@@ -399,10 +402,6 @@ class FailureModeApplicabilityInferer:
         while isinstance(current, ast.Attribute):  # Attributes hold dotted module or object paths.
             current = current.value  # Move toward the root name.
         return current.id if isinstance(current, ast.Name) else ""  # Return a comparable root name.
-
-    def _module_path(self, module_name: str) -> Path | None:
-        candidate = self._root / Path(*module_name.split(".")).with_suffix(".py")  # Build a portable source path.
-        return candidate if candidate.exists() else None  # Only repository modules are valid evidence.
 
     def _source_tree(self, module_path: Path | None) -> tuple[ast.Module, str] | None:
         if module_path is None:  # Unknown modules cannot establish source-under-test behavior.
@@ -565,11 +564,11 @@ class SourceDrivenCoverageSlicer:
 
     def _roots_from_import_from(self, node: ast.ImportFrom) -> set[str]:
         """Return callable roots from one ``from x import y`` source import."""
-        module_path = self._module_path(node.module or "")  # Resolve only repository modules.
+        module_path = repository_module_path(self._root, node.module)  # Resolve only repository modules.
         roots: set[str] = set()  # Accumulate imported source symbols.
         for alias in node.names:  # Each alias can name a symbol or a submodule.
             submodule_path = (
-                self._module_path(f"{node.module}.{alias.name}") if node.module else None
+                repository_module_path(self._root, f"{node.module}.{alias.name}") if node.module else None
             )  # Package import.
             if module_path is not None or submodule_path is not None:  # Direct module or package submodule import.
                 roots.add(alias.asname or alias.name)  # Tests call the imported source by this name.
@@ -579,7 +578,7 @@ class SourceDrivenCoverageSlicer:
         """Return callable roots from one ``import x`` source import."""
         roots: set[str] = set()  # Accumulate source module aliases.
         for alias in node.names:  # One import statement can hold several modules.
-            module_path = self._module_path(alias.name)  # Resolve only repository modules.
+            module_path = repository_module_path(self._root, alias.name)  # Resolve only repository modules.
             if module_path is not None:  # Only repository source imports can clear failure-mode coverage.
                 roots.add(alias.asname or alias.name.split(".")[0])  # Tests call this root or alias.
         return roots  # Return all module roots from this import statement.
@@ -602,11 +601,6 @@ class SourceDrivenCoverageSlicer:
             return False  # Real tests must call imported product source.
         except ValueError:
             return True  # Analyzer fixtures live outside tests/ and can define local source under test.
-
-    def _module_path(self, module_name: str) -> Path | None:
-        """Return a repository module path for source imports."""
-        candidate = self._root / Path(*module_name.split(".")).with_suffix(".py")  # Build portable module path.
-        return candidate if candidate.exists() else None  # Only existing repository modules are valid source roots.
 
     def _call_root(self, node: ast.AST) -> str:
         """Return the leftmost root name of a call target."""
