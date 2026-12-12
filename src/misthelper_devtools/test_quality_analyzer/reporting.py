@@ -40,7 +40,7 @@ class ReportBuilder:
         findings: Iterable[Finding],  # Detector output, any order.
         skipped: Iterable[SkippedFile],  # Excluded files (FR-002).
         parse_errors: Iterable[ParseError],  # Non-fatal AST parse failures (FR-018).
-        stale_baseline_entries: Iterable[str],  # File paths per FR-019.
+        stale_baseline_entries: Iterable[str],  # Stale entries per FR-019: file paths and resolved findings.
         config_snapshot: ConfigSnapshot,  # Effective config after CLI merge.
         engine_version: str,  # Value of __version__ at run time.
         generated_at: str,  # ISO-8601 UTC timestamp with seconds precision.

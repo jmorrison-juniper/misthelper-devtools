@@ -347,10 +347,10 @@ class TestQualityCLI:
             scanned_posix = {p.as_posix() for p, _t, _s in parsed_files}
             # Include skipped files too -- they were scanned even though excluded from detection.
             scanned_posix.update(s.file_path for s in skipped)
-            stale_entries = BaselineDiffer().stale_entries(baseline, scanned_posix)
+            stale_entries = BaselineDiffer().stale_entries(baseline, scanned_posix, findings)
             # 9b. --prune-baseline rewrites the file without the stale entries (issue #1769).
             if args.prune_baseline:
-                self._prune_baseline(baseline, stale_entries, baseline_path)
+                self._prune_baseline(baseline, scanned_posix, findings, baseline_path)
                 stale_entries = ()  # The rewritten file holds no stale entry.
         elif args.prune_baseline:
             # A prune needs a file to rewrite, so an empty --baseline is invalid usage.
@@ -518,20 +518,22 @@ class TestQualityCLI:
     def _prune_baseline(
         self,
         baseline: Baseline,  # Baseline loaded from the baseline path.
-        stale_entries: tuple[str, ...],  # Paths the scan can no longer reach.
+        scanned_posix: set[str],  # Files that this scan read, as POSIX paths.
+        findings: Sequence[Finding],  # Findings that this run produced.
         baseline_path: Path,  # File that the prune rewrites in place.
     ) -> None:
-        """Rewrite the baseline without the stale entries (issue #1769)."""
-        # info-before names the file, so an operator can trace the write.
-        _LOGGER.info("Pruning %s stale entry path(s) from %s", len(stale_entries), baseline_path)
+        """Rewrite the baseline without the entries that this scan no longer produces (issues #1769 and #94)."""
         # One differ serves both calls, because the class holds no state.
         differ = BaselineDiffer()
-        # Keep every finding whose file the scan still reaches.
-        retained = differ.prune(baseline, stale_entries)
+        # Keep each entry whose file the scan read and whose finding the scan still produces.
+        retained = differ.prune(baseline, scanned_posix, findings)
+        dropped = len(baseline.findings) - len(retained)
+        # info-before names the file, so an operator can trace the write.
+        _LOGGER.info("Pruning %s stale baseline entries from %s", dropped, baseline_path)
         # Write the canonical JSON array back to the same path.
         differ.write(baseline_path, retained)
-        # The stdout line reports the result, because the summary line omits it.
-        sys.stdout.write("prune: dropped %d stale baseline path(s)\n" % len(stale_entries))
+        # The stdout line reports the count of removed entries, because the summary line omits it.
+        sys.stdout.write("prune: dropped %d stale baseline entries\n" % dropped)
         # debug-after states the retained count for a quick log check.
         _LOGGER.debug("Baseline holds %s finding(s) after the prune", len(retained))
 

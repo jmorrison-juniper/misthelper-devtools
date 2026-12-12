@@ -34,16 +34,23 @@ repository.
 
 ## Stale baseline entries
 
-The analyzer scans a file only when the name starts with `test_` or ends with
-`_test.py`. A `conftest.py` file and a helper module fail both rules, so the
-analyzer skips them. A baseline entry for such a file can never match a finding
-again. The run reports the count under `stale_baseline_entries`.
+A baseline entry is stale in one of two cases:
+
+- The scan did not read its file. The analyzer scans a file only when the name
+  starts with `test_` or ends with `_test.py`. A `conftest.py` file and a helper
+  module fail both rules, so the analyzer skips them. A baseline entry for such a
+  file can never match a finding again.
+- The scan read its file, and the scan no longer produces the finding.
+
+The run reports each stale entry under `stale_baseline_entries`. A file entry
+shows the path. A finding entry shows `file:line rule_id`.
 
 Run `test-quality-analyzer --prune-baseline` to drop those entries. The command
-keeps every entry that the scan can still reach, writes the baseline in the same
-canonical form, and exits 0. Issue #1769 recorded 6 stale entries that this
-command removed. Run the command again after a test file moves or leaves the
-scan set, so the count stays at 0.
+keeps only the entries that the scan still produces in a file that it read. It
+writes the baseline in the same canonical form, and it exits 0. Issue #1769
+recorded 6 stale entries that this command removed. If a test file moves, leaves
+the scan set, or stops producing a finding, run the command again. The count then
+stays at 0.
 
 `--prune-baseline`, `--gate`, and `--write-baseline` select a mode. Pass one
 mode only. Two modes together exit 2.

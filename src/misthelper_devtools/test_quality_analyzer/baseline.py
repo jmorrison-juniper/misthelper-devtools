@@ -150,29 +150,57 @@ class BaselineDiffer:
 
     def stale_entries(
         self,
-        baseline: Baseline,  # Baseline whose file_paths to audit.
+        baseline: Baseline,  # Baseline whose entries to audit.
         scanned_files: Iterable[str],  # POSIX paths of files actually scanned this run.
+        current: Iterable[Finding],  # Findings that this run produced.
     ) -> tuple[str, ...]:
-        """Return baseline file_paths absent from `scanned_files` (FR-019)."""
+        """Return the stale baseline entries: absent files, and findings that the scan no longer produces."""
         # Snapshot the scanned set for O(1) membership tests.
         scanned_set = set(scanned_files)
         # Collect distinct baseline paths not present in the scanned set.
-        stale = {f.file_path for f in baseline.findings if f.file_path not in scanned_set}
+        stale_paths = {f.file_path for f in baseline.findings if f.file_path not in scanned_set}
+        # Describe each resolved finding by its file, line, and rule, so an operator can find it.
+        resolved = {
+            f"{f.file_path}:{f.line_number} {f.rule_id}" for f in self.resolved_findings(baseline, scanned_set, current)
+        }
         # Sort for deterministic output ordering.
-        return tuple(sorted(stale))
+        return tuple(sorted(stale_paths | resolved))
+
+    def resolved_findings(
+        self,
+        baseline: Baseline,  # Baseline whose findings to audit.
+        scanned_files: Iterable[str],  # POSIX paths of files actually scanned this run.
+        current: Iterable[Finding],  # Findings that this run produced.
+    ) -> tuple[Finding, ...]:
+        """Return the baseline findings in a scanned file that this run no longer produces (issue #94)."""
+        # Snapshot the scanned set and the current identities for O(1) membership tests.
+        scanned_set = set(scanned_files)
+        current_keys = {_canonical_key(f) for f in current}
+        # Keep a finding only when its file was scanned and no current finding matches its identity.
+        resolved = tuple(
+            sorted(
+                (f for f in baseline.findings if f.file_path in scanned_set and _canonical_key(f) not in current_keys),
+                key=_canonical_key,
+            )
+        )
+        return resolved
 
     def prune(
         self,
         baseline: Baseline,  # Baseline to filter.
-        stale_paths: Iterable[str],  # Paths the scan can no longer reach.
+        scanned_files: Iterable[str],  # POSIX paths of files actually scanned this run.
+        current: Iterable[Finding],  # Findings that this run produced.
     ) -> tuple[Finding, ...]:
-        """Return the baseline findings that name no stale path (issue #1769)."""
-        # Snapshot the stale paths for O(1) membership tests.
-        stale_set = set(stale_paths)
+        """Return the baseline findings that the scan still produces in a scanned file (issues #1769 and #94)."""
+        # Snapshot the scanned set and the current identities for O(1) membership tests.
+        scanned_set = set(scanned_files)
+        current_keys = {_canonical_key(f) for f in current}
         # info-before names the work, per Principle VII.
-        _LOGGER.info("Pruning %s stale path(s) from the baseline", len(stale_set))
-        # Keep each finding whose file the scan still reaches.
-        retained = tuple(f for f in baseline.findings if f.file_path not in stale_set)
+        _LOGGER.info("Pruning the baseline against %s scanned file(s)", len(scanned_set))
+        # Keep each finding whose file was scanned and whose identity this run still produces.
+        retained = tuple(
+            f for f in baseline.findings if f.file_path in scanned_set and _canonical_key(f) in current_keys
+        )
         # debug-after states how many findings survived the prune.
         _LOGGER.debug(
             "Prune kept %s of %s baseline finding(s)",
