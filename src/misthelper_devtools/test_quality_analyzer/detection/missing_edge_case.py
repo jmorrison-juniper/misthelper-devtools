@@ -27,6 +27,9 @@ from misthelper_devtools.test_quality_analyzer.detection import (  # Registry an
     Finding,
     Severity,
 )
+from misthelper_devtools.test_quality_analyzer.detection.source_modules import (  # Resolve module sources.
+    repository_module_path,
+)
 
 _LOGGER = logging.getLogger(__name__)  # Module logger lets the CLI control formatting.
 
@@ -248,7 +251,7 @@ class EdgeCaseApplicabilityInferer:
         signatures: dict[str, SourceSignature] = {}  # Build lookup by imported symbol alias.
         for node in tree.body:  # Imports at module scope define the test module contract.
             if isinstance(node, ast.ImportFrom) and node.module:  # Direct imports can name source symbols.
-                module_path = self._module_path(node.module)  # Resolve dotted module names to files.
+                module_path = repository_module_path(self._root, node.module)  # Resolve dotted module names to files.
                 for alias in node.names:  # Each alias can expose one callable to the test.
                     name = alias.asname or alias.name  # Tests call the alias when one exists.
                     signature = self._signature_from_module(module_path, alias.name)  # Read source signature.
@@ -261,7 +264,7 @@ class EdgeCaseApplicabilityInferer:
         for node in tree.body:  # Module imports live at top level in normal tests.
             if isinstance(node, ast.Import):  # `import src.foo as foo` exposes a module object.
                 for alias in node.names:  # One import statement can contain multiple modules.
-                    module_path = self._module_path(alias.name)  # Resolve the imported module.
+                    module_path = repository_module_path(self._root, alias.name)  # Resolve the imported module.
                     if module_path is not None:  # Only repository modules are useful here.
                         aliases[alias.asname or alias.name.split(".")[-1]] = module_path  # Store call prefix.
         return aliases  # Return module alias lookup.
@@ -331,10 +334,6 @@ class EdgeCaseApplicabilityInferer:
         collection = isinstance(default, ast.List | ast.Dict | ast.Tuple | ast.Set)  # Container default.
         optional = isinstance(default, ast.Constant) and default.value is None  # None default marks optional input.
         return EdgeCaseDomain(numeric=numeric, collection=collection, optional=optional)  # Return default domains.
-
-    def _module_path(self, module_name: str) -> Path | None:
-        candidate = self._root / Path(*module_name.split(".")).with_suffix(".py")  # Build platform-safe module path.
-        return candidate if candidate.exists() else None  # Return only existing source files.
 
     def _source_tree(self, module_path: Path | None) -> ast.Module | None:
         if module_path is None:  # Unknown modules cannot produce signatures.
