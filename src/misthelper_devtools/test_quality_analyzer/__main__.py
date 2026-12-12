@@ -44,7 +44,7 @@ from misthelper_devtools.test_quality_analyzer.changed_scope import (  # --chang
     ChangedScopeError,
     ChangedScopeResolver,
 )
-from misthelper_devtools.test_quality_analyzer.config import ConfigError, ConfigLoader  # Config loader.
+from misthelper_devtools.test_quality_analyzer.config import ConfigError, ConfigLoader, RuleIdResolver  # Config loader.
 from misthelper_devtools.test_quality_analyzer.detection import (
     Baseline,
     ConfigSnapshot,
@@ -290,6 +290,7 @@ class TestQualityCLI:
         findings.extend(untested_findings)  # Merge cross-file findings into the shared report list.
         detector_metrics.update(untested_metrics)  # Merge cross-file scope proof into the guard-visible metrics.
         # 6. Apply --disable-rule filtering and config severity overrides.
+        detected_findings = tuple(findings)  # Detector output before filters; stale and prune judge this set.
         findings = self._apply_config_filters(
             findings,
             disabled_rules=list(args.disable_rule),
@@ -347,10 +348,10 @@ class TestQualityCLI:
             scanned_posix = {p.as_posix() for p, _t, _s in parsed_files}
             # Include skipped files too -- they were scanned even though excluded from detection.
             scanned_posix.update(s.file_path for s in skipped)
-            stale_entries = BaselineDiffer().stale_entries(baseline, scanned_posix, findings)
+            stale_entries = BaselineDiffer().stale_entries(baseline, scanned_posix, detected_findings)
             # 9b. --prune-baseline rewrites the file without the stale entries (issue #1769).
             if args.prune_baseline:
-                self._prune_baseline(baseline, scanned_posix, findings, baseline_path)
+                self._prune_baseline(baseline, scanned_posix, detected_findings, baseline_path)
                 stale_entries = ()  # The rewritten file holds no stale entry.
         elif args.prune_baseline:
             # A prune needs a file to rewrite, so an empty --baseline is invalid usage.
@@ -384,7 +385,10 @@ class TestQualityCLI:
             detector_metrics,
             explicit_roots=args.roots is not None,
         ):
-            sys.stderr.write("test_quality_analyzer: %s inspected zero real modules\n" % failed_metric)
+            sys.stderr.write(
+                "test_quality_analyzer: %s inspected zero real modules under: %s\n"
+                % (failed_metric, ", ".join(root.as_posix() for root in roots)),  # Name each root that was searched.
+            )
             return 2  # A guard that measures nothing is an engine failure.
         # 13. Gate-mode exit logic (FR-018 + contracts/cli.md).
         if args.gate:
@@ -754,9 +758,12 @@ class TestQualityCLI:
         disabled_rules: Sequence[str],  # From --disable-rule (repeatable).
         config_snapshot: ConfigSnapshot,  # Effective config snapshot for severity overrides.
     ) -> list[Finding]:
-        """Drop --disable-rule findings and apply severity overrides from the config."""
-        # Freeze disabled rule ids into a set for O(1) membership tests.
-        disabled_set = frozenset(disabled_rules)  # No-op when empty.
+        """Drop disabled-rule findings and apply severity overrides from the config."""
+        # Resolve each --disable-rule name, so an old name disables the detector rules that replaced it.
+        resolver = RuleIdResolver()
+        disabled_set = frozenset(rule_id for name in disabled_rules for rule_id in resolver.resolve(name))
+        # Add the rules that the [rules] table of the config disables, so a config disable takes effect.
+        disabled_set |= frozenset(rule_id for rule_id, enabled in config_snapshot.rules_enabled.items() if not enabled)
         # Load the severity override mapping from the immutable snapshot.
         severity_overrides = config_snapshot.severity_overrides  # rule_id -> Severity.
         # Rebuild the findings list applying both filters at once.

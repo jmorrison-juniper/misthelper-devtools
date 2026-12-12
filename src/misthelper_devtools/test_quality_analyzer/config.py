@@ -11,6 +11,7 @@ from __future__ import annotations  # Postponed annotations.
 
 import logging  # info/debug logging per Principle VII.
 import tomllib  # Stdlib TOML parser (Python 3.11+).
+from collections.abc import Mapping  # Read-only type for the legacy-name table.
 from pathlib import Path  # Path type for load().
 from types import MappingProxyType  # Read-only mapping wrapper for immutability.
 from typing import Any  # TOML values are heterogeneous before validation.
@@ -23,51 +24,109 @@ from misthelper_devtools.test_quality_analyzer.detection import (  # Types come 
 
 _LOGGER = logging.getLogger(__name__)  # Module logger.
 
-# The 18 canonical rule ids (matches config.toml [rules] table exactly).
+# The rule ids that the detectors emit. A config key or a --disable-rule value must name one of
+# these, directly or through the legacy map below (issue #68).
 _KNOWN_RULE_IDS: frozenset[str] = frozenset(
     {
         "untested_public_function",
-        "weak_bare_truthy",
-        "weak_assert_not_none",
-        "weak_mock_called",
-        "weak_broad_raises",
-        "weak_no_assertions",
-        "weak_self_mock",
-        "missing_timeout",
-        "missing_connection_error",
-        "missing_http_4xx",
-        "missing_http_5xx",
-        "missing_malformed_json",
-        "missing_empty_body",
-        "edge_empty_value",
-        "edge_none_value",
-        "edge_oversized_value",
-        "edge_unicode_value",
-        "tautological_return_echo",
+        "weak_zero_assertions",
+        "weak_bare_assert",
+        "weak_is_not_none",
+        "weak_mock_called_no_args",
+        "weak_pytest_raises_exception",
+        "weak_self_mock_echo",
+        "missing_fm_connection_timeout",
+        "missing_fm_connection_error",
+        "missing_fm_http_4xx",
+        "missing_fm_http_5xx",
+        "missing_fm_malformed_json",
+        "missing_fm_empty_body",
+        "missing_ec_empty_input",
+        "missing_ec_zero_value",
+        "missing_ec_negative_value",
+        "missing_ec_none_input",
+        "taut_literal_true",
+        "taut_isinstance_type_self",
+        "taut_literal_equality",
+        "taut_variable_self_compare",
     }
 )
 
-# Built-in defaults used when config.toml is missing/empty (mirrors the file).
+# Old config spellings and the detector rule ids that replace them. The loader maps each old key
+# and logs a warning, so an existing configuration keeps its meaning (issue #68).
+_LEGACY_RULE_IDS: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        "weak_bare_truthy": ("weak_bare_assert",),
+        "weak_assert_not_none": ("weak_is_not_none",),
+        "weak_mock_called": ("weak_mock_called_no_args",),  # Narrowed to the only form the detector emits.
+        "weak_broad_raises": ("weak_pytest_raises_exception",),
+        "weak_no_assertions": ("weak_zero_assertions",),
+        "weak_self_mock": ("weak_self_mock_echo",),
+        "missing_timeout": ("missing_fm_connection_timeout",),
+        "missing_connection_error": ("missing_fm_connection_error",),
+        "missing_http_4xx": ("missing_fm_http_4xx",),
+        "missing_http_5xx": ("missing_fm_http_5xx",),
+        "missing_malformed_json": ("missing_fm_malformed_json",),
+        "missing_empty_body": ("missing_fm_empty_body",),
+        "edge_empty_value": ("missing_ec_empty_input",),
+        "edge_none_value": ("missing_ec_none_input",),
+        "tautological_return_echo": (
+            "taut_literal_true",
+            "taut_isinstance_type_self",
+            "taut_literal_equality",
+            "taut_variable_self_compare",
+        ),
+    }
+)
+
+# Old config keys that no detector emits. The loader accepts them with a warning and ignores them.
+_RETIRED_RULE_IDS: frozenset[str] = frozenset({"edge_oversized_value", "edge_unicode_value"})
+
+# Built-in severities, equal to the severity that each detector assigns (mirrors config.toml).
 _DEFAULT_SEVERITIES: dict[str, Severity] = {
     "untested_public_function": Severity.HIGH,
-    "weak_bare_truthy": Severity.MEDIUM,
-    "weak_assert_not_none": Severity.MEDIUM,
-    "weak_mock_called": Severity.HIGH,
-    "weak_broad_raises": Severity.MEDIUM,
-    "weak_no_assertions": Severity.HIGH,
-    "weak_self_mock": Severity.HIGH,
-    "missing_timeout": Severity.HIGH,
-    "missing_connection_error": Severity.HIGH,
-    "missing_http_4xx": Severity.MEDIUM,
-    "missing_http_5xx": Severity.HIGH,
-    "missing_malformed_json": Severity.MEDIUM,
-    "missing_empty_body": Severity.LOW,
-    "edge_empty_value": Severity.LOW,
-    "edge_none_value": Severity.LOW,
-    "edge_oversized_value": Severity.LOW,
-    "edge_unicode_value": Severity.LOW,
-    "tautological_return_echo": Severity.HIGH,
+    "weak_zero_assertions": Severity.MEDIUM,
+    "weak_bare_assert": Severity.MEDIUM,
+    "weak_is_not_none": Severity.MEDIUM,
+    "weak_mock_called_no_args": Severity.MEDIUM,
+    "weak_pytest_raises_exception": Severity.MEDIUM,
+    "weak_self_mock_echo": Severity.MEDIUM,
+    "missing_fm_connection_timeout": Severity.MEDIUM,
+    "missing_fm_connection_error": Severity.MEDIUM,
+    "missing_fm_http_4xx": Severity.MEDIUM,
+    "missing_fm_http_5xx": Severity.MEDIUM,
+    "missing_fm_malformed_json": Severity.MEDIUM,
+    "missing_fm_empty_body": Severity.MEDIUM,
+    "missing_ec_empty_input": Severity.MEDIUM,
+    "missing_ec_zero_value": Severity.MEDIUM,
+    "missing_ec_negative_value": Severity.MEDIUM,
+    "missing_ec_none_input": Severity.MEDIUM,
+    "taut_literal_true": Severity.MEDIUM,
+    "taut_isinstance_type_self": Severity.MEDIUM,
+    "taut_literal_equality": Severity.MEDIUM,
+    "taut_variable_self_compare": Severity.MEDIUM,
 }
+
+
+class RuleIdResolver:
+    """Maps a config or CLI rule name to the detector rule ids that it names (issue #68)."""
+
+    def resolve(self, name: str) -> tuple[str, ...]:
+        """Return the detector rule ids that `name` stands for. A retired name returns an empty tuple."""
+        # A current detector rule id stands for itself.
+        if name in _KNOWN_RULE_IDS:
+            return (name,)
+        # A legacy name stands for the detector rules that replaced it.
+        if name in _LEGACY_RULE_IDS:
+            return _LEGACY_RULE_IDS[name]
+        # A retired name stands for no rule. Any other name stands for itself, so it matches nothing.
+        if name in _RETIRED_RULE_IDS:
+            return ()
+        return (name,)
+
+    def is_recognized(self, name: str) -> bool:
+        """Return True when `name` is a current, legacy, or retired rule name."""
+        return name in _KNOWN_RULE_IDS or name in _LEGACY_RULE_IDS or name in _RETIRED_RULE_IDS
 
 
 class ConfigError(Exception):
@@ -76,6 +135,10 @@ class ConfigError(Exception):
 
 class ConfigLoader:
     """Reads and validates the analyzer's TOML configuration file."""
+
+    def __init__(self) -> None:
+        """Create the loader with the resolver that maps old rule names."""
+        self._resolver = RuleIdResolver()  # Maps legacy and retired [rules]/[severity] keys.
 
     def load(self, path: Path) -> ConfigSnapshot:
         """Parse `path` and return a validated ConfigSnapshot."""
@@ -122,12 +185,29 @@ class ConfigLoader:
         merged = {rule_id: True for rule_id in _KNOWN_RULE_IDS}
         # Iterate user-supplied keys and validate id + value.
         for key, value in table.items():
-            if key not in _KNOWN_RULE_IDS:
+            if not self._resolver.is_recognized(key):
                 raise ConfigError(f"Unknown rule id in [rules]: {key}")
             if not isinstance(value, bool):
                 raise ConfigError(f"[rules].{key} must be boolean, got {type(value).__name__}")
-            merged[key] = value  # Apply the override.
+            # Apply the override to every detector rule that the key names.
+            for rule_id in self._resolve_config_key(key, "[rules]"):
+                merged[rule_id] = value
         return merged
+
+    def _resolve_config_key(self, key: str, table_name: str) -> tuple[str, ...]:
+        """Return the detector rule ids that a config key names, and warn when the key is an old name."""
+        # Resolve once, so the warning and the mapping cannot disagree.
+        rule_ids = self._resolver.resolve(key)
+        # A current name needs no warning.
+        if key in _KNOWN_RULE_IDS:
+            return rule_ids
+        # An old name with a replacement keeps its meaning, so the warning names the replacement.
+        if rule_ids:
+            _LOGGER.warning("%s '%s' is an old rule name. Use: %s", table_name, key, ", ".join(rule_ids))
+        # A retired name has no detector, so its setting has no effect.
+        else:
+            _LOGGER.warning("%s '%s' names no detector rule. The setting has no effect.", table_name, key)
+        return rule_ids
 
     def _parse_severities(self, table: dict[str, Any]) -> dict[str, Severity]:
         """Validate [severity] table and merge with built-in defaults."""
@@ -135,14 +215,17 @@ class ConfigLoader:
         merged: dict[str, Severity] = dict(_DEFAULT_SEVERITIES)
         # Iterate overrides and validate rule id + severity string.
         for key, value in table.items():
-            if key not in _KNOWN_RULE_IDS:
+            if not self._resolver.is_recognized(key):
                 raise ConfigError(f"Unknown rule id in [severity]: {key}")
             if not isinstance(value, str):
                 raise ConfigError(f"[severity].{key} must be a taxonomy string")
             try:
-                merged[key] = Severity(value)  # Enum coerce validates the taxonomy.
+                severity = Severity(value)  # Enum coerce validates the taxonomy.
             except ValueError as exc:
                 raise ConfigError(f"[severity].{key}: unknown severity '{value}'") from exc
+            # Apply the override to every detector rule that the key names.
+            for rule_id in self._resolve_config_key(key, "[severity]"):
+                merged[rule_id] = severity
         return merged
 
     def _parse_predicate(self, exclusions: dict[str, Any]) -> MistApiPredicate:

@@ -5,53 +5,59 @@
 #   [severity]   per-rule severity overrides (critical/high/medium/low)
 #   [exclusions] Mist-API predicate + additional path globs
 #
-# Every rule id below matches the RuleId enumeration in data-model.md.
+# Every rule id below is emitted by a detector. An old rule name still works, with a warning.
 
 [rules]
 # Untested public function detector (US1, Detector 1).
 untested_public_function = true
-# Weak-assertion sub-rules (US1, Detector 2 -- six sub-rules, one per FR-004 pattern).
-weak_bare_truthy = true
-weak_assert_not_none = true
-weak_mock_called = true
-weak_broad_raises = true
-weak_no_assertions = true
-weak_self_mock = true
-# Missing failure-mode sub-rules (US1, Detector 4 -- six sub-rules from FR-005).
-missing_timeout = true
-missing_connection_error = true
-missing_http_4xx = true
-missing_http_5xx = true
-missing_malformed_json = true
-missing_empty_body = true
-# Missing edge-case sub-rules (US1, Detector 5 -- heuristic, FR-006).
-edge_empty_value = true
-edge_none_value = true
-edge_oversized_value = true
-edge_unicode_value = true
-# Tautological detector (US1, Detector 3 -- FR-007).
-tautological_return_echo = true
+# Weak-assertion rules (US1, Detector 2 -- one rule per FR-004 pattern).
+weak_zero_assertions = true
+weak_bare_assert = true
+weak_is_not_none = true
+weak_mock_called_no_args = true
+weak_pytest_raises_exception = true
+weak_self_mock_echo = true
+# Missing failure-mode rules (US1, Detector 4 -- FR-005).
+missing_fm_connection_timeout = true
+missing_fm_connection_error = true
+missing_fm_http_4xx = true
+missing_fm_http_5xx = true
+missing_fm_malformed_json = true
+missing_fm_empty_body = true
+# Missing edge-case rules (US1, Detector 5 -- heuristic, FR-006).
+missing_ec_empty_input = true
+missing_ec_zero_value = true
+missing_ec_negative_value = true
+missing_ec_none_input = true
+# Tautological rules (US1, Detector 3 -- FR-007).
+taut_literal_true = true
+taut_isinstance_type_self = true
+taut_literal_equality = true
+taut_variable_self_compare = true
 
 [severity]
-# Defaults derived from FR-009 taxonomy mapping. Maintainer can override per rule.
-untested_public_function = "high"    # default: high
-weak_bare_truthy = "medium"          # default: medium
-weak_assert_not_none = "medium"      # default: medium
-weak_mock_called = "high"            # default: high
-weak_broad_raises = "medium"         # default: medium
-weak_no_assertions = "high"          # default: high
-weak_self_mock = "high"              # default: high
-missing_timeout = "high"             # default: high (HTTP path)
-missing_connection_error = "high"    # default: high
-missing_http_4xx = "medium"          # default: medium
-missing_http_5xx = "high"            # default: high
-missing_malformed_json = "medium"    # default: medium
-missing_empty_body = "low"           # default: low
-edge_empty_value = "low"             # default: low (heuristic)
-edge_none_value = "low"              # default: low (heuristic)
-edge_oversized_value = "low"         # default: low (heuristic)
-edge_unicode_value = "low"           # default: low (heuristic)
-tautological_return_echo = "high"    # default: high
+# Defaults equal the severity that each detector assigns. A maintainer can override a rule.
+untested_public_function = "high"
+weak_zero_assertions = "medium"
+weak_bare_assert = "medium"
+weak_is_not_none = "medium"
+weak_mock_called_no_args = "medium"
+weak_pytest_raises_exception = "medium"
+weak_self_mock_echo = "medium"
+missing_fm_connection_timeout = "medium"
+missing_fm_connection_error = "medium"
+missing_fm_http_4xx = "medium"
+missing_fm_http_5xx = "medium"
+missing_fm_malformed_json = "medium"
+missing_fm_empty_body = "medium"
+missing_ec_empty_input = "medium"
+missing_ec_zero_value = "medium"
+missing_ec_negative_value = "medium"
+missing_ec_none_input = "medium"
+taut_literal_true = "medium"
+taut_isinstance_type_self = "medium"
+taut_literal_equality = "medium"
+taut_variable_self_compare = "medium"
 
 [exclusions]
 # Additional POSIX-style path globs; matched files are skipped with reason "user_excluded".
