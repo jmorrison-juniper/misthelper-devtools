@@ -303,12 +303,11 @@ class TestQualityCLI:
         baseline_path = Path(baseline_arg) if baseline_enabled else None
         # 8. --write-baseline short-circuit: write findings, emit summary, exit 0.
         if args.write_baseline:
-            if not baseline_enabled:
+            if baseline_path is None:  # An empty --baseline leaves no path to write, so fail closed.
                 sys.stderr.write(
                     "test_quality_analyzer: --write-baseline requires --baseline path\n",
                 )
                 return 2  # Invalid usage.
-            assert baseline_path is not None  # baseline_enabled proves the path exists for mypy.
             BaselineDiffer().write(baseline_path, findings)  # Overwrite baseline in place.
             _LOGGER.info("Wrote baseline (%s findings) to %s", len(findings), baseline_path)
             # Still emit the standard report/summary/stdout artifacts for auditability.
@@ -330,15 +329,16 @@ class TestQualityCLI:
         diff = None  # BaselineDiff | None -- populated only when baseline is enabled.
         gate_evaluation = None  # GateEvaluation | None -- populated only in --gate mode.
         stale_entries: tuple[str, ...] = ()  # Absent-file advisory entries.
-        if baseline_enabled:
-            assert baseline_path is not None  # baseline_enabled proves the path exists for all baseline calls.
+        if baseline_path is not None:  # Compare only when a baseline path exists; an empty path disables it.
             if args.gate:
                 gate_evaluation = evaluate_gate(findings, baseline_path)  # Validate the required baseline first.
                 if gate_evaluation.exit_code == 2:
                     sys.stderr.write(gate_evaluation.stderr_line)  # State why the gate cannot compare.
                     return 2  # Required gate inputs must fail closed.
-                assert gate_evaluation.baseline is not None  # Successful gate evaluation always parsed a baseline.
-                assert gate_evaluation.diff is not None  # Successful gate evaluation always computed a diff.
+                # A successful gate always carries a baseline and a diff, so fail closed when one is missing.
+                if gate_evaluation.baseline is None or gate_evaluation.diff is None:
+                    sys.stderr.write("test_quality_analyzer: the gate evaluation returned no baseline or diff\n")
+                    return 2  # Engine error exit code.
                 baseline = gate_evaluation.baseline  # Reuse the parsed baseline for stale-entry checks.
                 diff = gate_evaluation.diff  # Reuse the tested diff for the final gate result.
             else:
@@ -405,7 +405,9 @@ class TestQualityCLI:
                 )
                 return 2  # Invalid usage in gate mode without a baseline.
             if gate_evaluation is None:
-                assert baseline_path is not None  # A non-disabled gate always has a comparator path here.
+                if baseline_path is None:  # A non-disabled gate always has a comparator path here.
+                    sys.stderr.write('test_quality_analyzer: --gate requires --baseline (got "")\n')
+                    return 2  # Invalid usage in gate mode without a baseline.
                 gate_evaluation = evaluate_gate(findings, baseline_path)  # Defensive fallback for future callers.
             sys.stdout.write(gate_evaluation.stdout_line)  # Print the ratchet comparison result.
             if gate_evaluation.exit_code == 1:
