@@ -113,7 +113,7 @@ class Report:
     findings: tuple[Finding, ...]  # Deterministically sorted findings.
     skipped_files: tuple[SkippedFile, ...]  # Files excluded per FR-002.
     parse_errors: tuple[ParseError, ...]  # Non-fatal parse failures (FR-018).
-    stale_baseline_entries: tuple[str, ...]  # File paths per FR-019 advisory.
+    stale_baseline_entries: tuple[str, ...]  # Stale entries per FR-019: file paths and resolved findings.
 
 
 @dataclass(frozen=True, slots=True)

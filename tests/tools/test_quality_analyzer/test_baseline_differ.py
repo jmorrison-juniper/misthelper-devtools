@@ -133,8 +133,39 @@ def test_stale_advisory_flags_missing_files() -> None:
     present = _make_finding(file_path="tests/still_here.py")
     absent = _make_finding(file_path="tests/deleted.py")
     baseline = Baseline(findings=(present, absent))
-    stale = differ.stale_entries(baseline, scanned_files={"tests/still_here.py"})
+    stale = differ.stale_entries(baseline, scanned_files={"tests/still_here.py"}, current=(present,))
     assert stale == ("tests/deleted.py",)  # Deterministically sorted single entry.
+
+
+def test_a_resolved_finding_in_a_scanned_file_is_stale_and_pruned() -> None:
+    """A finding that disappears from a scanned file is a stale entry, and the prune drops it (issue #94)."""
+    differ = BaselineDiffer()
+    kept = _make_finding(file_path="tests/scanned.py", line_number=10, rule_id="weak_bare_assert")
+    resolved = _make_finding(file_path="tests/scanned.py", line_number=20, rule_id="weak_zero_assertions")
+    baseline = Baseline(findings=(kept, resolved))
+    scanned = {"tests/scanned.py"}
+    assert differ.stale_entries(baseline, scanned_files=scanned, current=(kept,)) == (
+        "tests/scanned.py:20 weak_zero_assertions",
+    )
+    assert differ.prune(baseline, scanned, (kept,)) == (kept,)  # Only the finding the scan still produces remains.
+
+
+def test_a_finding_in_an_unscanned_file_is_pruned_even_when_the_scan_still_matches_its_identity() -> None:
+    """A baseline entry for a file that the scan did not read is pruned, so the prune judges only scanned files."""
+    differ = BaselineDiffer()
+    finding = _make_finding(file_path="tests/deleted.py")
+    baseline = Baseline(findings=(finding,))
+    assert differ.prune(baseline, {"tests/other.py"}, (finding,)) == ()
+
+
+def test_prune_keeps_every_finding_that_the_scan_still_produces() -> None:
+    """A prune against an unchanged scan keeps every baseline entry, so a clean run removes nothing."""
+    differ = BaselineDiffer()
+    first = _make_finding(file_path="tests/a.py", line_number=1)
+    second = _make_finding(file_path="tests/b.py", line_number=2)
+    baseline = Baseline(findings=(first, second))
+    assert differ.prune(baseline, {"tests/a.py", "tests/b.py"}, (first, second)) == (first, second)
+    assert differ.stale_entries(baseline, {"tests/a.py", "tests/b.py"}, (first, second)) == ()
 
 
 def test_load_missing_file_returns_empty_baseline(tmp_path: Path) -> None:
