@@ -24,6 +24,9 @@ logger = logging.getLogger(__name__)  # Use a module logger so tests can identif
 # defect that issue #1796 reports.
 _DEFINITION_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 
+# The statement types that define a method inside a class body.
+_FUNCTION_NODES = (ast.FunctionDef, ast.AsyncFunctionDef)
+
 # A held git index lock or a credential prompt blocks a git call with no bound.
 # This cap turns that stall into a clear message instead of a six-hour CI job.
 _GIT_TIMEOUT_SECONDS = 30
@@ -36,6 +39,23 @@ class SymbolDelta:
     path: str  # The repository path that the tool compared.
     lost: tuple[str, ...] = ()  # Names present in the base revision and absent now.
     added: tuple[str, ...] = ()  # Names absent in the base revision and present now.
+    problems: tuple[str, ...] = ()  # Declared relocations that the head revision does not verify.
+
+
+@dataclass(frozen=True)
+class Relocation:
+    """One declared move of a module-level function into a module-level class."""
+
+    name: str  # The module-level function that the change moved.
+    destination: str  # The module-level class that must hold a method of the same name.
+
+    @classmethod
+    def from_text(cls, text: str) -> Relocation:
+        """Parse a NAME=CLASS declaration and reject any other shape."""
+        name, separator, destination = text.partition("=")  # Split on the first equals sign only.
+        if not separator or not name.isidentifier() or not destination.isidentifier():  # Both sides must be names.
+            raise ValueError(f"expected NAME=CLASS with two identifiers, got {text!r}")  # Explain the expected shape.
+        return cls(name=name, destination=destination)  # Build the immutable declaration.
 
 
 class SymbolTableComparator:
@@ -66,46 +86,66 @@ class SymbolTableComparator:
         logger.debug("Collected %d module-level names from %s", len(names), label)  # Log after the parse.
         return names  # The caller compares this set against the other revision.
 
-    def read_revision(self, revision: str, path: Path) -> str | None:
-        """Return the text of the path at the revision, or None when git cannot read it."""
-        target = f"{revision}:{path.as_posix()}"  # git wants a forward-slash path on every platform.
+    def _run_git(self, arguments: list[str]) -> subprocess.CompletedProcess[str] | None:
+        """Run one git command in the repository, or return None when git cannot run it."""
         git_path = shutil.which("git")  # Resolve an absolute path, so the call passes no bare name.
-        if git_path is None:  # A host without git cannot supply the base revision.
+        if git_path is None:  # A host without git cannot supply any revision.
             print("symbol_diff: PATH holds no git executable")  # Tell the operator what is missing.
-            return None  # The caller skips this file.
-        logger.info("Reading %s from git", target)  # Log before the read.
+            return None  # The caller reports the unreadable input.
         try:
-            completed = subprocess.run(  # nosec B603 - shutil.which resolved the path and the rest are literals.
-                [git_path, "show", target],  # A fixed argument list, so no shell parses the target.
-                capture_output=True,  # Capture the file text from stdout.
+            return subprocess.run(  # nosec B603 - shutil.which resolved the path and the subcommand is a literal.
+                [git_path, *arguments],  # A fixed argument list, so no shell parses the revision.
+                capture_output=True,  # Capture the output text from stdout and stderr.
                 text=True,  # Decode to str, because ast.parse reads text.
-                check=False,  # An unknown path returns 128, which this method reports itself.
+                check=False,  # The caller reads the return code and reports the failure itself.
                 cwd=self.repository_root,  # Read the repository, not the caller working directory.
                 timeout=_GIT_TIMEOUT_SECONDS,  # A credential prompt must not stall the gate forever.
             )
         except subprocess.TimeoutExpired:  # git held the pipe past the bound.
             # Name the bound, so the operator can tell a stall from a crash.
-            print(f"symbol_diff: git show passed {_GIT_TIMEOUT_SECONDS}s and was stopped")
-            logging.warning("The git show command passed the %ds bound", _GIT_TIMEOUT_SECONDS)
-            return None  # The caller skips this file.
-        if completed.returncode != 0 and revision == "HEAD":  # A polluted test environment can block git HEAD reads.
-            worktree_text = self._read_head_from_worktree(path)  # Fall back to the checked-out file for HEAD only.
-            if worktree_text is not None:  # The file exists in the current work tree.
-                return worktree_text  # Preserve the HEAD test contract without using a bad git environment.
-        if completed.returncode != 0:  # git could not resolve the revision or the path.
+            print(f"symbol_diff: git {arguments[0]} passed {_GIT_TIMEOUT_SECONDS}s and was stopped")
+            logging.warning("The git %s command passed the %ds bound", arguments[0], _GIT_TIMEOUT_SECONDS)
+            return None  # The caller reports the unreadable input.
+
+    def path_presence(self, revision: str, path: Path) -> bool | None:
+        """Return whether the revision holds the path, or None when the revision is unreadable."""
+        resolved = self._run_git(
+            ["rev-parse", "--verify", "--quiet", f"{revision}^{{commit}}"]
+        )  # Confirm the revision.
+        if resolved is None or resolved.returncode != 0:  # An unknown revision must not look like a new file.
+            print(f"symbol_diff: cannot resolve revision {revision}")  # Name the unresolved revision.
+            return None  # The caller reports the unreadable base.
+        logger.info("Checking whether %s holds %s", revision, path.as_posix())  # Log before the check.
+        present = self._run_git(["cat-file", "-e", f"{revision}:{path.as_posix()}"])  # Exit 0 means the path exists.
+        if present is None:  # git could not run the check, so no answer exists.
+            return None  # The caller reports the unreadable base.
+        logger.debug("The revision %s holds %s: %s", revision, path.as_posix(), present.returncode == 0)  # Log result.
+        return present.returncode == 0  # True when git found the path at the revision.
+
+    def read_revision(self, revision: str, path: Path) -> str | None:
+        """Return the text of the path at the revision, or None when git cannot read it."""
+        target = f"{revision}:{path.as_posix()}"  # git wants a forward-slash path on every platform.
+        logger.info("Reading %s from git", target)  # Log before the read.
+        completed = self._run_git(["show", target])  # Read the blob, never the work tree.
+        if completed is None or completed.returncode != 0:  # A missing git, a stall, or a bad target stops the read.
             print(f"symbol_diff: cannot read {target}")  # Name the unreadable target.
             logger.warning("The git show command failed for %s", target)  # Log after the failure.
-            return None  # The caller skips this file.
+            return None  # The caller treats the input as unreadable.
         logger.debug("Read %d characters from %s", len(completed.stdout), target)  # Log after the read.
         return completed.stdout  # The caller parses this text.
 
-    def _read_head_from_worktree(self, path: Path) -> str | None:
-        """Return the work-tree text for a HEAD path when git cannot read it."""
-        worktree_path = self.repository_root / path  # Resolve against the repository, not the working directory.
-        if not worktree_path.is_file():  # A missing work-tree file must stay a failed read.
-            return None  # Let the caller print the original git failure.
-        logger.info("Reading %s from the work tree after a failed HEAD read", path)  # Log the fallback read.
-        return worktree_path.read_text(encoding="utf-8")  # Return the checked-out text for the HEAD revision.
+    def _base_names(self, base: str, path: Path) -> set[str] | None:
+        """Return the base names, an empty set for a file new since the base, or None when unreadable."""
+        presence = self.path_presence(base, path)  # Separate an absent new file from an unreadable revision.
+        if presence is None:  # The revision itself could not be read, so no base set exists.
+            return None  # The caller fails the run.
+        if not presence:  # A file that the base lacks is new, so each of its names counts as added.
+            print(f"symbol_diff: {path.as_posix()} is new since {base}; its names count as added")  # Say so.
+            return set()  # An empty base set makes every module-level name an added name.
+        base_source = self.read_revision(base, path)  # The base text comes from git, not from disk.
+        if base_source is None:  # An unreadable blob must never become an empty base set.
+            return None  # The caller fails the run.
+        return self.collect_names(base_source, f"{base}:{path.as_posix()}")  # Names before the change.
 
     def compare(self, base_names: set[str], head_names: set[str], path: str) -> SymbolDelta:
         """Return the names that the change lost and the names that it added."""
@@ -116,37 +156,102 @@ class SymbolTableComparator:
         return SymbolDelta(path=path, lost=lost, added=added)  # The report method prints this record.
 
     def report(self, deltas: list[SymbolDelta]) -> int:
-        """Print every delta and return 1 when any file lost or added a name."""
-        changed = [delta for delta in deltas if delta.lost or delta.added]  # A quiet file needs no line.
+        """Print every delta and return 1 when any file lost, added, or failed a declared relocation."""
+        changed = [delta for delta in deltas if delta.lost or delta.added or delta.problems]  # Skip quiet files.
         for delta in changed:  # One group of lines for each changed file keeps the output readable.
             print(f"symbol_diff: {delta.path}")  # Name the file before its names.
             print(f"  lost:  {', '.join(delta.lost) or '(none)'}")  # A lost name blocks the sweep.
             print(f"  added: {', '.join(delta.added) or '(none)'}")  # An added name can shadow an import.
+            for problem in delta.problems:  # Each failed declaration names its own reason.
+                print(f"  problem: {problem}")  # State why the declared move was not accepted.
         if not changed:  # Every compared file holds the same module-level names.
             print("symbol_diff: no module-level name changed")  # State the clean result plainly.
             return 0  # Exit code 0 lets the sweep continue.
         logger.info("Reported a symbol table change in %d file(s)", len(changed))  # Log the outcome.
         return 1  # Exit code 1 stops a sweep that changed the symbol table.
 
-    def run(self, base: str, paths: list[str]) -> int:
-        """Compare every path against the base revision and return the process exit code."""
-        logger.info("Comparing %d path(s) against base revision %s", len(paths), base)  # Log before.
-        results = (self._inspect(base, Path(name)) for name in paths)  # One delta for each path.
-        deltas = [delta for delta in results if delta is not None]  # Drop the paths that nobody could read.
-        logger.debug("Collected %d comparable delta(s)", len(deltas))  # Log after the comparison.
-        return self.report(deltas)  # The report method owns the exit code.
+    def run(self, base: str, paths: list[str], relocations: tuple[Relocation, ...] = ()) -> int:
+        """Compare every path against the base revision and return the process exit code.
 
-    def _inspect(self, base: str, path: Path) -> SymbolDelta | None:
-        """Return the delta for one path, or None when either revision does not parse."""
-        base_source = self.read_revision(base, path)  # The base text comes from git, not from disk.
+        Exit code 2 marks an input or usage failure. It wins over a clean or changed report,
+        because a comparison that did not run cannot prove that the symbol table is intact.
+        """
+        if base.startswith("-"):  # A dash-led value reads as a git option, so it is a usage error.
+            print("symbol_diff: the base revision must not start with a dash")  # Name the rule.
+            return 2  # Exit code 2 marks a usage error.
+        if relocations and len(paths) != 1:  # A declaration names one destination, so it may apply to one file only.
+            print("symbol_diff: --relocate needs exactly one path")  # Name the usage error.
+            return 2  # Exit code 2 marks a usage error, not a comparison result.
+        logger.info("Comparing %d path(s) against base revision %s", len(paths), base)  # Log before.
+        deltas: list[SymbolDelta] = []  # Collects each comparison that completed.
+        for name in paths:  # Each path is compared or counted as unreadable, and none is dropped silently.
+            delta = self._inspect(base, Path(name), relocations)  # Compare one path.
+            if delta is not None:  # A None result already printed the reason.
+                deltas.append(delta)  # Keep the completed comparison.
+        unreadable = len(paths) - len(deltas)  # Each path that did not compare counts as a failure.
+        logger.debug("Collected %d comparable delta(s), %d unreadable", len(deltas), unreadable)  # Log after.
+        if not deltas:  # Zero comparisons is never a success, even when paths were named.
+            print("symbol_diff: no path was compared")  # State why the run fails.
+            return 2  # Exit code 2 marks an input failure.
+        exit_code = self.report(deltas)  # Print every comparison that did complete.
+        if unreadable:  # One unreadable input fails the run after the completed comparisons print.
+            print(f"symbol_diff: {unreadable} of {len(paths)} path(s) could not be compared")  # Name the count.
+            return 2  # Exit code 2 marks an input failure.
+        return exit_code  # The report method owns the 0 and 1 results.
+
+    def _inspect(self, base: str, path: Path, relocations: tuple[Relocation, ...]) -> SymbolDelta | None:
+        """Return the delta for one path, or None when either side cannot be read or parsed."""
+        base_names = self._base_names(base, path)  # None when the base is unreadable or does not parse.
         head_source = self._read_worktree(path)  # The head text comes from the work tree.
-        if base_source is None or head_source is None:  # One side is missing, so no comparison is honest.
-            return None  # Report nothing rather than a false lost-name list.
-        base_names = self.collect_names(base_source, f"{base}:{path.as_posix()}")  # Names before the change.
+        if base_names is None or head_source is None:  # One side is missing, so no comparison is honest.
+            return None  # The reason is already printed, and the run counts this path as unreadable.
         head_names = self.collect_names(head_source, path.as_posix())  # Names after the change.
-        if base_names is None or head_names is None:  # A file that does not parse yields no trusted set.
+        if head_names is None:  # A head file that does not parse yields no trusted set.
             return None  # The collect_names method already named the file and the line.
-        return self.compare(base_names, head_names, path.as_posix())  # Both sides parsed, so compare them.
+        delta = self.compare(base_names, head_names, path.as_posix())  # Both sides parsed, so compare them.
+        return self.apply_relocations(delta, head_source, relocations)  # Account only for the verified moves.
+
+    def collect_class_methods(self, source: str, class_name: str) -> set[str] | None:
+        """Return the method names of a module-level class, or None when no such class exists."""
+        tree = ast.parse(source)  # The caller already parsed this text, so it parses again without error.
+        for node in tree.body:  # Only a top-level statement can define a module-level class.
+            if isinstance(node, ast.ClassDef) and node.name == class_name:  # The declared destination class.
+                return {member.name for member in node.body if isinstance(member, _FUNCTION_NODES)}  # Methods only.
+        return None  # The class is absent, so no move can land in it.
+
+    def apply_relocations(
+        self, delta: SymbolDelta, head_source: str, relocations: tuple[Relocation, ...]
+    ) -> SymbolDelta:
+        """Remove each verified move from the lost and added names and report each failed declaration."""
+        logger.info("Verifying %d declared relocation(s) in %s", len(relocations), delta.path)  # Log before.
+        lost = set(delta.lost)  # Mutable copy, so an accepted move can leave the lost set.
+        added = set(delta.added)  # Mutable copy, so the destination class can leave the added set.
+        problems = list(delta.problems)  # Keep the problems that the comparison already holds.
+        for relocation in relocations:  # Each declaration stands on its own and is verified alone.
+            problem = self._relocation_problem(relocation, lost, head_source)  # Check the declared move.
+            if problem is None:  # The head revision holds the method in the destination class.
+                lost.discard(relocation.name)  # The name did not vanish, so it is not lost.
+                added.discard(relocation.destination)  # The destination class is the accounted addition.
+            else:  # A declaration that the head does not support is a failure, not a skip.
+                problems.append(problem)  # Record the reason for the report.
+        logger.debug("Verified relocations leave %d lost and %d added name(s)", len(lost), len(added))  # Log after.
+        return SymbolDelta(
+            path=delta.path,
+            lost=tuple(sorted(lost)),
+            added=tuple(sorted(added)),
+            problems=tuple(problems),
+        )  # Return the adjusted record for the report.
+
+    def _relocation_problem(self, relocation: Relocation, lost: set[str], head_source: str) -> str | None:
+        """Return why a declared move is not verified, or None when the head holds the method."""
+        if relocation.name not in lost:  # The base name survived at module level, so the declaration is stale.
+            return f"stale relocation: {relocation.name} is not a lost name"  # Ask the operator to drop it.
+        members = self.collect_class_methods(head_source, relocation.destination)  # Read the destination class.
+        if members is None:  # No module-level class of that name exists in the head revision.
+            return f"relocation unverified: class {relocation.destination} is absent"  # Name the missing class.
+        if relocation.name not in members:  # The class exists, but the function was not moved into it.
+            return f"relocation unverified: {relocation.name} is not a method of {relocation.destination}"  # Name it.
+        return None  # The head revision holds the method in the destination class.
 
     def _read_worktree(self, path: Path) -> str | None:
         """Return the work tree text of the path, or None when the read fails."""

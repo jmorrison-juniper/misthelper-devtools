@@ -68,7 +68,16 @@ python -m misthelper_devtools.ste_linter path\to\file.md
 python -m misthelper_devtools.test_quality_analyzer --roots tests
 python -m misthelper_devtools.compliance_analyzer src\
 python -m misthelper_devtools.symbol_diff --base main path\to\file.py
+python -m misthelper_devtools.symbol_diff --base main --relocate _helper=ParserRules path\to\file.py
 ```
+
+The `symbol-diff` exit codes are: 0 for no lost or added name, 1 for a lost or added name, and 2 for an
+input or usage failure. An input failure covers an unknown revision, an unreadable or unparseable file, and
+a run that names no path. A file that the base lacks counts as new, and each of its names counts as added.
+`--relocate NAME=CLASS` accepts one module-level function that moved to a method of `CLASS` in the same
+file. The tool accepts the move only when the head revision defines `CLASS` at module level and `NAME` as
+one of its methods, and `NAME` is no longer a module-level name. It checks that the method exists, not
+that its body is unchanged. Each declaration covers its own name only, and it needs exactly one path.
 
 Twenty-one tools also install as a command.
 

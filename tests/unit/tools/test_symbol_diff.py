@@ -9,11 +9,16 @@ result on the exact defect that it exists to catch.
 
 from __future__ import annotations  # Postponed annotations keep the type hints light.
 
+import subprocess  # Builds the temporary git repository for the integration cases.
 from pathlib import Path  # Builds the temporary file path for the syntax error case.
 
 import pytest  # Supplies the tmp_path fixture and the parametrize marker.
 
-from misthelper_devtools.symbol_diff.comparator import SymbolDelta, SymbolTableComparator  # The code under test.
+from misthelper_devtools.symbol_diff.comparator import (  # The code under test.
+    Relocation,
+    SymbolDelta,
+    SymbolTableComparator,
+)
 
 
 @pytest.fixture(name="comparator")
@@ -129,11 +134,165 @@ def test_run_reports_a_clean_tree_for_an_unchanged_file(
     assert "cannot read" not in captured  # Prove that git resolved the path, so the pass is not vacuous.
 
 
-def test_run_skips_a_path_that_the_work_tree_lacks(
+def test_run_fails_when_the_work_tree_lacks_the_path(
     comparator: SymbolTableComparator, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    """An unreadable path yields no delta, so the run reports a clean result."""
+    """An unreadable head path is a failed input, so the run exits 2 and never reports a clean result (issue #111)."""
     missing = tmp_path / "absent.py"  # A path that no file backs.
     exit_code = comparator.run("HEAD", [str(missing)])  # Compare a path that nobody can read.
-    assert exit_code == 0  # A skipped path never invents a lost name.
-    assert "cannot read" in capsys.readouterr().out  # The run states why it skipped the path.
+    captured = capsys.readouterr().out  # Read the printed report.
+    assert exit_code == 2  # An unreadable input never passes the gate.
+    assert "cannot read" in captured  # The run states why it failed.
+    assert "no module-level name changed" not in captured  # A failed comparison is not a clean one.
+
+
+BASE_MODULE = (
+    "def _parse_canonical_address(text):\n    return text.strip()\n\n\n"
+    "def _reject_scope(scope):\n    if not scope:\n        raise ValueError('scope')\n    return scope\n\n\n"
+    "def keep_public(value):\n    return value\n"
+)  # The committed module with two private functions and one public function.
+MOVED_MODULE = (
+    "class CanonicalAddressRules:\n"
+    "    def _parse_canonical_address(self, text):\n        return text.strip()\n\n"
+    "    def _reject_scope(self, scope):\n"
+    "        if not scope:\n            raise ValueError('scope')\n        return scope\n\n"
+    "\n"
+    "def keep_public(value):\n    return value\n"
+)  # The same behavior after both private functions moved into a class.
+
+
+def _git(repository: Path, *arguments: str) -> None:
+    """Run one git command in the test repository with a fixed argument list."""
+    subprocess.run(
+        ["git", *arguments], cwd=repository, check=True, capture_output=True
+    )  # nosec B603 B607 - fixed args.
+
+
+@pytest.fixture(name="repository")
+def fixture_repository(tmp_path: Path) -> Path:
+    """Return a repository whose HEAD holds BASE_MODULE as module.py."""
+    _git(tmp_path, "init", "-q")  # Create an empty repository in the temporary directory.
+    _git(tmp_path, "config", "user.email", "test@example.com")  # Local identity for the seed commit.
+    _git(tmp_path, "config", "user.name", "Test")  # Local identity for the seed commit.
+    _git(tmp_path, "config", "commit.gpgsign", "false")  # A host signing policy must not block the seed commit.
+    (tmp_path / "module.py").write_text(BASE_MODULE, encoding="utf-8")  # The base side of every comparison.
+    _git(tmp_path, "add", "-A")  # Stage the seed file.
+    _git(tmp_path, "commit", "-q", "-m", "seed")  # Commit the base revision that HEAD names.
+    return tmp_path
+
+
+def _write_work_tree(repository: Path, name: str, text: str) -> None:
+    """Write the head text of one file, without committing it, so the comparison reads the work tree."""
+    (repository / name).write_text(text, encoding="utf-8")  # The head side of the comparison.
+
+
+@pytest.mark.parametrize("text", ["NAME", "=CLASS", "NAME=", "A=B=C", "1BAD=Class", "NAME=bad-class"])
+def test_relocation_rejects_a_malformed_declaration(text: str) -> None:
+    """Every shape other than NAME=CLASS with two identifiers is refused before any comparison."""
+    with pytest.raises(ValueError):
+        Relocation.from_text(text)  # The parser must raise on the malformed text.
+
+
+def test_relocation_parses_a_name_and_a_destination() -> None:
+    """A well-formed declaration keeps the function name and the destination class."""
+    relocation = Relocation.from_text("_reject_scope=CanonicalAddressRules")  # One valid declaration.
+    assert relocation == Relocation(name="_reject_scope", destination="CanonicalAddressRules")  # Both sides kept.
+
+
+def test_run_fails_on_an_undeclared_move(repository: Path) -> None:
+    """Without a declaration, a function that moved into a class is still a lost name."""
+    _write_work_tree(repository, "module.py", MOVED_MODULE)  # The intentional move, undeclared.
+    assert SymbolTableComparator(repository_root=repository).run("HEAD", ["module.py"]) == 1  # The gate stays closed.
+
+
+def test_run_accepts_every_verified_move(repository: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Each declared move that the head verifies leaves the lost and added names, so the run exits 0."""
+    _write_work_tree(repository, "module.py", MOVED_MODULE)  # The intentional move.
+    relocations = (
+        Relocation(name="_parse_canonical_address", destination="CanonicalAddressRules"),
+        Relocation(name="_reject_scope", destination="CanonicalAddressRules"),
+    )  # One declaration for each moved function.
+    exit_code = SymbolTableComparator(repository_root=repository).run("HEAD", ["module.py"], relocations)
+    assert exit_code == 0  # Every removal is accounted for.
+    assert "no module-level name changed" in capsys.readouterr().out  # The clean result is stated.
+
+
+def test_run_fails_when_a_moved_name_is_not_declared(repository: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A declaration covers only its own name, so the other undeclared removal still fails the run."""
+    _write_work_tree(repository, "module.py", MOVED_MODULE)  # Both functions moved.
+    relocations = (Relocation(name="_parse_canonical_address", destination="CanonicalAddressRules"),)  # Only one.
+    exit_code = SymbolTableComparator(repository_root=repository).run("HEAD", ["module.py"], relocations)
+    assert exit_code == 1  # The undeclared removal blocks the sweep.
+    assert "_reject_scope" in capsys.readouterr().out  # The report names the unaccounted name.
+
+
+def test_run_fails_when_the_destination_lacks_the_method(repository: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A declared class without the named method does not verify the move, so the name stays lost."""
+    head = "class CanonicalAddressRules:\n    def _parse_canonical_address(self, text):\n        return text\n"
+    _write_work_tree(repository, "module.py", head + "\n\ndef keep_public(value):\n    return value\n")  # No _reject.
+    relocations = (Relocation(name="_reject_scope", destination="CanonicalAddressRules"),)  # A false declaration.
+    exit_code = SymbolTableComparator(repository_root=repository).run("HEAD", ["module.py"], relocations)
+    captured = capsys.readouterr().out  # Read the printed report.
+    assert exit_code == 1  # An unverified move fails the gate.
+    assert "relocation unverified: _reject_scope is not a method of CanonicalAddressRules" in captured  # Reason stated.
+
+
+def test_run_fails_when_the_destination_class_is_absent(repository: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A declared destination that the head does not define fails the run and names the missing class."""
+    _write_work_tree(repository, "module.py", "def keep_public(value):\n    return value\n")  # Both names gone.
+    relocations = (Relocation(name="_parse_canonical_address", destination="Missing"),)  # No such class.
+    exit_code = SymbolTableComparator(repository_root=repository).run("HEAD", ["module.py"], relocations)
+    assert exit_code == 1  # The unverified move fails the gate.
+    assert "relocation unverified: class Missing is absent" in capsys.readouterr().out  # Reason stated.
+
+
+def test_run_fails_on_a_stale_declaration(repository: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A declaration for a name that the head still defines at module level is stale, so it fails."""
+    relocations = (Relocation(name="_reject_scope", destination="CanonicalAddressRules"),)  # Nothing moved.
+    exit_code = SymbolTableComparator(repository_root=repository).run("HEAD", ["module.py"], relocations)
+    assert exit_code == 1  # A stale declaration must not linger silently.
+    assert "stale relocation: _reject_scope is not a lost name" in capsys.readouterr().out  # Reason stated.
+
+
+def test_run_rejects_relocations_across_several_paths(repository: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A declaration names one file, so it cannot be applied to a multi-path run."""
+    relocations = (Relocation(name="_reject_scope", destination="CanonicalAddressRules"),)  # One declaration.
+    exit_code = SymbolTableComparator(repository_root=repository).run("HEAD", ["module.py", "other.py"], relocations)
+    assert exit_code == 2  # A usage error, not a comparison result.
+    assert "--relocate needs exactly one path" in capsys.readouterr().out  # The reason is stated.
+
+
+def test_run_fails_when_the_base_revision_is_unknown(repository: Path) -> None:
+    """An unresolvable base revision is an input failure, never an empty base set (issue #111)."""
+    assert SymbolTableComparator(repository_root=repository).run("no-such-revision", ["module.py"]) == 2  # Fails.
+
+
+def test_run_fails_when_no_path_is_named(repository: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Zero comparisons is never a success, so an empty path list exits 2."""
+    exit_code = SymbolTableComparator(repository_root=repository).run("HEAD", [])  # Nothing to compare.
+    assert exit_code == 2  # A run that compared nothing must not pass.
+    assert "no path was compared" in capsys.readouterr().out  # The reason is stated.
+
+
+def test_run_fails_on_a_head_file_that_does_not_parse(repository: Path) -> None:
+    """An unparseable head file is an unreadable input, so the run exits 2."""
+    _write_work_tree(repository, "module.py", "def broken(:\n")  # A syntax error on the head side.
+    assert SymbolTableComparator(repository_root=repository).run("HEAD", ["module.py"]) == 2  # Input failure.
+
+
+def test_run_counts_a_new_file_names_as_added(repository: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A file that the base lacks is explicit: it is named as new and every name counts as added."""
+    _write_work_tree(repository, "fresh.py", "def fresh():\n    return 1\n")  # Absent at HEAD, present now.
+    exit_code = SymbolTableComparator(repository_root=repository).run("HEAD", ["fresh.py"])  # Compare it.
+    captured = capsys.readouterr().out  # Read the printed report.
+    assert exit_code == 1  # An added name still blocks the sweep, as before.
+    assert "fresh.py is new since HEAD" in captured  # The new-file treatment is stated.
+    assert "added: fresh" in captured  # The added name is reported.
+
+
+def test_run_passes_an_empty_new_file(repository: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A new file with no module-level names is compared and reported clean, not skipped."""
+    _write_work_tree(repository, "empty.py", "")  # New and empty.
+    exit_code = SymbolTableComparator(repository_root=repository).run("HEAD", ["empty.py"])  # Compare it.
+    assert exit_code == 0  # No name was lost or added.
+    assert "no module-level name changed" in capsys.readouterr().out  # The clean result is stated.
