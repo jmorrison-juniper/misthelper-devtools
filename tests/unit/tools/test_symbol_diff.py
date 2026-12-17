@@ -14,6 +14,7 @@ from pathlib import Path  # Builds the temporary file path for the syntax error 
 
 import pytest  # Supplies the tmp_path fixture and the parametrize marker.
 
+from misthelper_devtools.symbol_diff.__main__ import main as symbol_diff_main  # The CLI parser under test.
 from misthelper_devtools.symbol_diff.comparator import (  # The code under test.
     Relocation,
     SymbolDelta,
@@ -144,6 +145,7 @@ def test_run_fails_when_the_work_tree_lacks_the_path(
     assert exit_code == 2  # An unreadable input never passes the gate.
     assert "cannot read" in captured  # The run states why it failed.
     assert "no module-level name changed" not in captured  # A failed comparison is not a clean one.
+    assert "is new since" not in captured  # A missing head file is never described as a new file.
 
 
 BASE_MODULE = (
@@ -307,7 +309,7 @@ def test_run_rejects_relocations_across_several_paths(repository: Path, capsys: 
     relocations = (Relocation(name="_reject_scope", destination="CanonicalAddressRules"),)  # One declaration.
     exit_code = SymbolTableComparator(repository_root=repository).run("HEAD", ["module.py", "other.py"], relocations)
     assert exit_code == 2  # A usage error, not a comparison result.
-    assert "--relocate needs exactly one path" in capsys.readouterr().out  # The reason is stated.
+    assert "need exactly one path" in capsys.readouterr().out  # The reason is stated.
 
 
 def test_run_fails_when_the_base_revision_is_unknown(repository: Path) -> None:
@@ -344,3 +346,68 @@ def test_run_passes_an_empty_new_file(repository: Path, capsys: pytest.CaptureFi
     exit_code = SymbolTableComparator(repository_root=repository).run("HEAD", ["empty.py"])  # Compare it.
     assert exit_code == 0  # No name was lost or added.
     assert "no module-level name changed" in capsys.readouterr().out  # The clean result is stated.
+
+
+IMPORT_HEAD = BASE_MODULE + "\nfrom component_selection import ComponentSelectionCli\n"  # A legitimate new import.
+
+
+def test_run_fails_on_an_undeclared_import(repository: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A new import with no declaration still fails the gate, as before."""
+    _write_work_tree(repository, "module.py", IMPORT_HEAD)  # The import, undeclared.
+    exit_code = SymbolTableComparator(repository_root=repository).run("HEAD", ["module.py"])  # No declaration.
+    assert exit_code == 1  # The undeclared addition blocks the sweep.
+    assert "added: ComponentSelectionCli" in capsys.readouterr().out  # The addition is reported.
+
+
+def test_run_accepts_a_declared_intended_addition(repository: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A declared import that the head adds is shown as a declared addition, so the run exits 0."""
+    _write_work_tree(repository, "module.py", IMPORT_HEAD)  # The intended import.
+    exit_code = SymbolTableComparator(repository_root=repository).run(
+        "HEAD", ["module.py"], intended_additions=("ComponentSelectionCli",)
+    )
+    captured = capsys.readouterr().out  # Read the decision output.
+    assert exit_code == 0  # The declared addition is explained.
+    assert "accounted addition: ComponentSelectionCli (declared intended addition)" in captured  # Stays visible.
+    assert "no unaccounted module-level name change" in captured  # Accurate clean line.
+    assert "no module-level name changed" not in captured  # The table did change, so do not claim otherwise.
+
+
+def test_run_keeps_a_removal_failing_beside_a_declared_addition(
+    repository: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A declared addition does not excuse a lost function, so the removal still exits 1."""
+    head = "from component_selection import ComponentSelectionCli\n\n\ndef keep_public(value):\n    return value\n"
+    _write_work_tree(repository, "module.py", head)  # Both private functions removed, one import added.
+    exit_code = SymbolTableComparator(repository_root=repository).run(
+        "HEAD", ["module.py"], intended_additions=("ComponentSelectionCli",)
+    )
+    captured = capsys.readouterr().out  # Read the decision output.
+    assert exit_code == 1  # The unaccounted removal blocks the sweep.
+    assert "lost:  _parse_canonical_address, _reject_scope" in captured  # Every removal is still named.
+
+
+def test_run_fails_on_a_stale_intended_addition(repository: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A declared addition that the head does not add is stale, so it fails instead of passing silently."""
+    exit_code = SymbolTableComparator(repository_root=repository).run(
+        "HEAD", ["module.py"], intended_additions=("NeverAdded",)
+    )
+    assert exit_code == 1  # A stale declaration must not linger.
+    assert "stale intended addition: NeverAdded is not a new module-level name" in capsys.readouterr().out
+
+
+def test_run_rejects_intended_additions_across_several_paths(
+    repository: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A declared addition names one file, so it cannot apply to a multi-path run."""
+    exit_code = SymbolTableComparator(repository_root=repository).run(
+        "HEAD", ["module.py", "other.py"], intended_additions=("ComponentSelectionCli",)
+    )
+    assert exit_code == 2  # A usage error, not a comparison result.
+    assert "--relocate and --add need exactly one path" in capsys.readouterr().out  # Reason stated.
+
+
+def test_cli_rejects_an_add_value_that_is_not_an_identifier() -> None:
+    """The --add value must be a bare identifier, so a dashed name fails at parse time."""
+    with pytest.raises(SystemExit) as failure:  # argparse exits with status 2 on a bad value.
+        symbol_diff_main(["--base", "HEAD", "--add", "bad-name", "module.py"])  # One invalid value.
+    assert failure.value.code == 2  # The parser rejected the value before any comparison.
