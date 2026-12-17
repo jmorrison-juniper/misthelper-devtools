@@ -23,6 +23,13 @@ def _parse_relocation(text: str) -> Relocation:
         raise argparse.ArgumentTypeError(str(error)) from error  # Let argparse print the reason.
 
 
+def _parse_identifier(text: str) -> str:
+    """Return a declared addition name, or fail the parser when the text is not a Python identifier."""
+    if not text.isidentifier():  # Only a bare name can match a module-level binding.
+        raise argparse.ArgumentTypeError(f"expected one identifier, got {text!r}")  # Explain the expected shape.
+    return text  # The name is used as a module-level key.
+
+
 def _build_parser() -> argparse.ArgumentParser:
     """Return the command-line parser for the tool."""
     parser = argparse.ArgumentParser(prog="symbol-diff", description=_DESCRIPTION)  # Name the console script.
@@ -35,6 +42,13 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="NAME=CLASS",
         help="Accept a module-level function NAME that moved to a method of class CLASS. Needs one path.",
     )  # Each declaration is verified against the head revision, never trusted.
+    parser.add_argument(
+        "--add",
+        action="append",
+        type=_parse_identifier,
+        metavar="NAME",
+        help="Accept a new module-level name NAME, such as an intended import. Needs one path.",
+    )  # The head must add NAME, or the declaration fails. Undeclared additions still fail.
     parser.add_argument("--verbose", action="store_true", help="Print the DEBUG log lines.")  # Log level.
     parser.add_argument("--version", action="version", version=__version__)  # Report the format version.
     return parser  # The caller parses the command line with this object.
@@ -55,7 +69,10 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(message)s",  # An ASCII only format, per the logging rule.
     )
     return SymbolTableComparator().run(
-        arguments.base, arguments.paths, tuple(arguments.relocate or ())
+        arguments.base,
+        arguments.paths,
+        tuple(arguments.relocate or ()),
+        tuple(arguments.add or ()),
     )  # Use exit code.
 
 

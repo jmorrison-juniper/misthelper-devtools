@@ -11,7 +11,7 @@ import ast  # Parses source text and never runs it, so a broken file stays reada
 import logging  # Records each read and each comparison, per the action logging rule.
 import shutil  # Resolves the git executable to an absolute path before the call.
 import subprocess  # nosec B404 - The class queries git, and the call below uses shell=False.
-from dataclasses import dataclass  # Builds the immutable per-file result record.
+from dataclasses import dataclass, replace  # Builds the immutable result record and copies it with changes.
 from pathlib import Path  # Holds every path, so no code hardcodes a separator.
 
 from misthelper_devtools.repository_root import resolve_repository_root  # One root answer for every tool here.
@@ -41,11 +41,12 @@ class SymbolDelta:
     added: tuple[str, ...] = ()  # Names absent in the base revision and present now.
     problems: tuple[str, ...] = ()  # Declared relocations that the head revision does not verify.
     relocated: tuple[str, ...] = ()  # Accepted moves, each shown as "NAME -> CLASS" in the report.
-    accounted: tuple[str, ...] = ()  # Added names that an accepted move explains, shown but not failing.
+    accounted: tuple[tuple[str, str], ...] = ()  # (name, reason) pairs for added names that a declaration explains.
 
     def unaccounted_added(self) -> tuple[str, ...]:
-        """Return the added names that no accepted move explains."""
-        return tuple(name for name in self.added if name not in self.accounted)  # Only these fail the gate.
+        """Return the added names that no accepted declaration explains."""
+        explained = {name for name, _reason in self.accounted}  # Names a verified declaration accounts for.
+        return tuple(name for name in self.added if name not in explained)  # Only these fail the gate.
 
 
 @dataclass(frozen=True)
@@ -170,8 +171,8 @@ class SymbolTableComparator:
             print(f"symbol_diff: {delta.path}")  # Name the file before its names.
             print(f"  lost:  {', '.join(delta.lost) or '(none)'}")  # A lost name blocks the sweep.
             print(f"  added: {', '.join(delta.added) or '(none)'}")  # Every added name is shown, accounted or not.
-            for name in delta.accounted:  # An added name that an accepted move explains is named as such.
-                print(f"  accounted addition: {name} (destination of a verified relocation)")  # Keep it visible.
+            for name, reason in delta.accounted:  # An added name that a declaration explains is named as such.
+                print(f"  accounted addition: {name} ({reason})")  # Keep it visible, with its reason.
             for move in delta.relocated:  # Every accepted move is named, so no move passes silently.
                 print(f"  relocated: {move} (method present in head; behavior not verified)")  # State the limit.
             for problem in delta.problems:  # Each failed declaration names its own reason.
@@ -187,7 +188,13 @@ class SymbolTableComparator:
         logger.info("Reported a symbol table change in %d file(s)", len(shown))  # Log the outcome.
         return 1  # Exit code 1 stops a sweep that changed the symbol table without accounting.
 
-    def run(self, base: str, paths: list[str], relocations: tuple[Relocation, ...] = ()) -> int:
+    def run(
+        self,
+        base: str,
+        paths: list[str],
+        relocations: tuple[Relocation, ...] = (),
+        intended_additions: tuple[str, ...] = (),
+    ) -> int:
         """Compare every path against the base revision and return the process exit code.
 
         Exit code 2 marks an input or usage failure. It wins over a clean or changed report,
@@ -196,13 +203,13 @@ class SymbolTableComparator:
         if base.startswith("-"):  # A dash-led value reads as a git option, so it is a usage error.
             print("symbol_diff: the base revision must not start with a dash")  # Name the rule.
             return 2  # Exit code 2 marks a usage error.
-        if relocations and len(paths) != 1:  # A declaration names one destination, so it may apply to one file only.
-            print("symbol_diff: --relocate needs exactly one path")  # Name the usage error.
+        if (relocations or intended_additions) and len(paths) != 1:  # A declaration names one file only.
+            print("symbol_diff: --relocate and --add need exactly one path")  # Name the usage error.
             return 2  # Exit code 2 marks a usage error, not a comparison result.
         logger.info("Comparing %d path(s) against base revision %s", len(paths), base)  # Log before.
         deltas: list[SymbolDelta] = []  # Collects each comparison that completed.
         for name in paths:  # Each path is compared or counted as unreadable, and none is dropped silently.
-            delta = self._inspect(base, Path(name), relocations)  # Compare one path.
+            delta = self._inspect(base, Path(name), relocations, intended_additions)  # Compare one path.
             if delta is not None:  # A None result already printed the reason.
                 deltas.append(delta)  # Keep the completed comparison.
         unreadable = len(paths) - len(deltas)  # Each path that did not compare counts as a failure.
@@ -216,17 +223,26 @@ class SymbolTableComparator:
             return 2  # Exit code 2 marks an input failure.
         return exit_code  # The report method owns the 0 and 1 results.
 
-    def _inspect(self, base: str, path: Path, relocations: tuple[Relocation, ...]) -> SymbolDelta | None:
+    def _inspect(
+        self,
+        base: str,
+        path: Path,
+        relocations: tuple[Relocation, ...],
+        intended_additions: tuple[str, ...],
+    ) -> SymbolDelta | None:
         """Return the delta for one path, or None when either side cannot be read or parsed."""
+        head_source = self._read_worktree(path)  # The head text comes from the work tree, read first.
+        if head_source is None:  # A missing head file must not be reported as a new file.
+            return None  # The reason is already printed, and the run counts this path as unreadable.
         base_names = self._base_names(base, path)  # None when the base is unreadable or does not parse.
-        head_source = self._read_worktree(path)  # The head text comes from the work tree.
-        if base_names is None or head_source is None:  # One side is missing, so no comparison is honest.
+        if base_names is None:  # One side is missing, so no comparison is honest.
             return None  # The reason is already printed, and the run counts this path as unreadable.
         head_names = self.collect_names(head_source, path.as_posix())  # Names after the change.
         if head_names is None:  # A head file that does not parse yields no trusted set.
             return None  # The collect_names method already named the file and the line.
         delta = self.compare(base_names, head_names, path.as_posix())  # Both sides parsed, so compare them.
-        return self.apply_relocations(delta, head_source, relocations)  # Account only for the verified moves.
+        moved = self.apply_relocations(delta, head_source, relocations)  # Account only for the verified moves.
+        return self.apply_intended_additions(moved, intended_additions)  # Then account for each declared addition.
 
     def collect_class_methods(self, source: str, class_name: str) -> set[str] | None:
         """Return the method names of a module-level class, or None when no such class exists."""
@@ -261,8 +277,23 @@ class SymbolTableComparator:
             added=tuple(sorted(added)),
             problems=tuple(problems),
             relocated=tuple(accepted),
-            accounted=tuple(sorted(destinations & added)),
+            accounted=tuple((name, "destination of a verified relocation") for name in sorted(destinations & added)),
         )  # Return the adjusted record for the report.
+
+    def apply_intended_additions(self, delta: SymbolDelta, intended: tuple[str, ...]) -> SymbolDelta:
+        """Account for each declared addition that the head adds, and fail each one that it does not add."""
+        logger.info("Verifying %d declared intended addition(s) in %s", len(intended), delta.path)  # Log before.
+        accounted = list(delta.accounted)  # Keep the accounted names that a move already explained.
+        problems = list(delta.problems)  # Keep the problems that the earlier checks already hold.
+        explained = {name for name, _reason in accounted}  # Names that a move or an earlier declaration covers.
+        for name in intended:  # Each declaration stands on its own.
+            if name not in delta.added:  # The head does not add this name, so the declaration is stale.
+                problems.append(f"stale intended addition: {name} is not a new module-level name")  # Say why.
+            elif name not in explained:  # A new name that no earlier check accounted for.
+                accounted.append((name, "declared intended addition"))  # Keep the addition visible as declared.
+                explained.add(name)  # Stop a duplicate declaration from listing the name twice.
+        logger.debug("Declared additions leave %d accounted and %d problem(s)", len(accounted), len(problems))  # Log.
+        return replace(delta, accounted=tuple(accounted), problems=tuple(problems))  # Return the adjusted record.
 
     def _relocation_problem(self, relocation: Relocation, lost: set[str], head_source: str) -> str | None:
         """Return why a declared move is not verified, or None when the head holds the method."""
