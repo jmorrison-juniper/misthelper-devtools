@@ -76,8 +76,10 @@ input or usage failure. An input failure covers an unknown revision, an unreadab
 a run that names no path. A file that the base lacks counts as new, and each of its names counts as added.
 `--relocate NAME=CLASS` accepts one module-level function that moved to a method of `CLASS` in the same
 file. The tool accepts the move only when the head revision defines `CLASS` at module level and `NAME` as
-one of its methods, and `NAME` is no longer a module-level name. It checks that the method exists, not
-that its body is unchanged. Each declaration covers its own name only, and it needs exactly one path.
+one of its methods, and `NAME` is no longer a module-level name. The report names each accepted move and
+shows `CLASS` as an accounted addition. It checks that the method exists, not that its body is unchanged,
+so method presence does not prove equivalent behavior. Each declaration covers its own name only, and it
+needs exactly one path. An added name that no accepted move explains still exits 1.
 
 Twenty-one tools also install as a command.
 
