@@ -213,8 +213,56 @@ def test_run_accepts_every_verified_move(repository: Path, capsys: pytest.Captur
         Relocation(name="_reject_scope", destination="CanonicalAddressRules"),
     )  # One declaration for each moved function.
     exit_code = SymbolTableComparator(repository_root=repository).run("HEAD", ["module.py"], relocations)
-    assert exit_code == 0  # Every removal is accounted for.
-    assert "no module-level name changed" in capsys.readouterr().out  # The clean result is stated.
+    captured = capsys.readouterr().out  # Read the printed report.
+    assert exit_code == 0  # Every removal is accounted for, and the class addition is explained by a move.
+    assert "no unaccounted module-level name change" in captured  # The clean result is stated accurately.
+    assert "no module-level name changed" not in captured  # A relocation must never claim an unchanged table.
+    assert "relocated: _parse_canonical_address -> CanonicalAddressRules" in captured  # Each move is named.
+    assert "relocated: _reject_scope -> CanonicalAddressRules" in captured  # Each move is named.
+    assert "accounted addition: CanonicalAddressRules" in captured  # The class addition stays visible.
+
+
+def test_run_keeps_an_undeclared_added_name_as_a_finding(repository: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """An added name that no accepted move explains still fails the gate and stays in the report."""
+    _write_work_tree(repository, "module.py", MOVED_MODULE + "\nEXTRA_NAME = 1\n")  # Unexplained addition.
+    relocations = (
+        Relocation(name="_parse_canonical_address", destination="CanonicalAddressRules"),
+        Relocation(name="_reject_scope", destination="CanonicalAddressRules"),
+    )  # Both moves are real, so only EXTRA_NAME is unaccounted.
+    exit_code = SymbolTableComparator(repository_root=repository).run("HEAD", ["module.py"], relocations)
+    captured = capsys.readouterr().out  # Read the printed report.
+    assert exit_code == 1  # The unexplained addition blocks the sweep.
+    assert "added: CanonicalAddressRules, EXTRA_NAME" in captured  # Every added name is listed.
+    assert "no unaccounted module-level name change" not in captured  # The finding is not hidden.
+
+
+def test_run_reports_the_exact_three_relocation_command(repository: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """The three moves from issue #5181 exit 0, name the class addition, and list all three moves."""
+    base = (
+        "def _parse_canonical_address(text):\n    return text\n\n\n"
+        "def _parse_canonical_network(text):\n    return text\n\n\n"
+        "def _reject_scope(scope):\n    return scope\n"
+    )  # The three private functions before the restructuring.
+    _git(repository, "rm", "-q", "module.py")  # Drop the seed so the base holds the three functions.
+    (repository / "module.py").write_text(base, encoding="utf-8")  # Recreate the base content.
+    _git(repository, "add", "module.py")  # Stage the base content.
+    _git(repository, "commit", "-q", "-m", "base three functions")  # Commit the base revision for HEAD.
+    head = (
+        "class CanonicalAddressRules:\n"
+        "    def _parse_canonical_address(self, text):\n        return text\n\n"
+        "    def _parse_canonical_network(self, text):\n        return text\n\n"
+        "    def _reject_scope(self, scope):\n        return scope\n"
+    )  # The restructured module, with each function now a method.
+    _write_work_tree(repository, "module.py", head)  # The head side of the comparison.
+    relocations = tuple(
+        Relocation(name=name, destination="CanonicalAddressRules")
+        for name in ("_parse_canonical_address", "_parse_canonical_network", "_reject_scope")
+    )  # The exact three declarations from the issue.
+    exit_code = SymbolTableComparator(repository_root=repository).run("HEAD", ["module.py"], relocations)
+    captured = capsys.readouterr().out  # Read the decision output.
+    assert exit_code == 0  # Each lost name is a verified move, and the added class is explained.
+    assert "accounted addition: CanonicalAddressRules" in captured  # The class addition is reported, not hidden.
+    assert captured.count("relocated: ") == 3  # All three accepted moves are named.
 
 
 def test_run_fails_when_a_moved_name_is_not_declared(repository: Path, capsys: pytest.CaptureFixture[str]) -> None:

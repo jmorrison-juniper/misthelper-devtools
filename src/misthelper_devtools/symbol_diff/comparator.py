@@ -40,6 +40,12 @@ class SymbolDelta:
     lost: tuple[str, ...] = ()  # Names present in the base revision and absent now.
     added: tuple[str, ...] = ()  # Names absent in the base revision and present now.
     problems: tuple[str, ...] = ()  # Declared relocations that the head revision does not verify.
+    relocated: tuple[str, ...] = ()  # Accepted moves, each shown as "NAME -> CLASS" in the report.
+    accounted: tuple[str, ...] = ()  # Added names that an accepted move explains, shown but not failing.
+
+    def unaccounted_added(self) -> tuple[str, ...]:
+        """Return the added names that no accepted move explains."""
+        return tuple(name for name in self.added if name not in self.accounted)  # Only these fail the gate.
 
 
 @dataclass(frozen=True)
@@ -156,19 +162,30 @@ class SymbolTableComparator:
         return SymbolDelta(path=path, lost=lost, added=added)  # The report method prints this record.
 
     def report(self, deltas: list[SymbolDelta]) -> int:
-        """Print every delta and return 1 when any file lost, added, or failed a declared relocation."""
-        changed = [delta for delta in deltas if delta.lost or delta.added or delta.problems]  # Skip quiet files.
-        for delta in changed:  # One group of lines for each changed file keeps the output readable.
+        """Print every delta and return 1 when any file lost a name, added an unaccounted name, or failed a move."""
+        shown = [
+            delta for delta in deltas if delta.lost or delta.added or delta.problems or delta.relocated
+        ]  # Skip quiet files.
+        for delta in shown:  # One group of lines for each file keeps the output readable.
             print(f"symbol_diff: {delta.path}")  # Name the file before its names.
             print(f"  lost:  {', '.join(delta.lost) or '(none)'}")  # A lost name blocks the sweep.
-            print(f"  added: {', '.join(delta.added) or '(none)'}")  # An added name can shadow an import.
+            print(f"  added: {', '.join(delta.added) or '(none)'}")  # Every added name is shown, accounted or not.
+            for name in delta.accounted:  # An added name that an accepted move explains is named as such.
+                print(f"  accounted addition: {name} (destination of a verified relocation)")  # Keep it visible.
+            for move in delta.relocated:  # Every accepted move is named, so no move passes silently.
+                print(f"  relocated: {move} (method present in head; behavior not verified)")  # State the limit.
             for problem in delta.problems:  # Each failed declaration names its own reason.
                 print(f"  problem: {problem}")  # State why the declared move was not accepted.
-        if not changed:  # Every compared file holds the same module-level names.
+        if not shown:  # Every compared file holds the same module-level names.
             print("symbol_diff: no module-level name changed")  # State the clean result plainly.
             return 0  # Exit code 0 lets the sweep continue.
-        logger.info("Reported a symbol table change in %d file(s)", len(changed))  # Log the outcome.
-        return 1  # Exit code 1 stops a sweep that changed the symbol table.
+        if not any(
+            delta.lost or delta.unaccounted_added() or delta.problems for delta in shown
+        ):  # Only accounted changes.
+            print("symbol_diff: no unaccounted module-level name change")  # Never claim an unchanged table here.
+            return 0  # Accepted moves and their accounted additions do not block the sweep.
+        logger.info("Reported a symbol table change in %d file(s)", len(shown))  # Log the outcome.
+        return 1  # Exit code 1 stops a sweep that changed the symbol table without accounting.
 
     def run(self, base: str, paths: list[str], relocations: tuple[Relocation, ...] = ()) -> int:
         """Compare every path against the base revision and return the process exit code.
@@ -225,13 +242,16 @@ class SymbolTableComparator:
         """Remove each verified move from the lost and added names and report each failed declaration."""
         logger.info("Verifying %d declared relocation(s) in %s", len(relocations), delta.path)  # Log before.
         lost = set(delta.lost)  # Mutable copy, so an accepted move can leave the lost set.
-        added = set(delta.added)  # Mutable copy, so the destination class can leave the added set.
+        added = set(delta.added)  # Added names stay visible; only the accounting below changes.
         problems = list(delta.problems)  # Keep the problems that the comparison already holds.
+        accepted: list[str] = []  # Each verified move, named for the report.
+        destinations: set[str] = set()  # Classes that an accepted move explains, for the accounted-addition list.
         for relocation in relocations:  # Each declaration stands on its own and is verified alone.
             problem = self._relocation_problem(relocation, lost, head_source)  # Check the declared move.
             if problem is None:  # The head revision holds the method in the destination class.
                 lost.discard(relocation.name)  # The name did not vanish, so it is not lost.
-                added.discard(relocation.destination)  # The destination class is the accounted addition.
+                destinations.add(relocation.destination)  # Mark the destination as explained by this move.
+                accepted.append(f"{relocation.name} -> {relocation.destination}")  # Keep the move visible.
             else:  # A declaration that the head does not support is a failure, not a skip.
                 problems.append(problem)  # Record the reason for the report.
         logger.debug("Verified relocations leave %d lost and %d added name(s)", len(lost), len(added))  # Log after.
@@ -240,6 +260,8 @@ class SymbolTableComparator:
             lost=tuple(sorted(lost)),
             added=tuple(sorted(added)),
             problems=tuple(problems),
+            relocated=tuple(accepted),
+            accounted=tuple(sorted(destinations & added)),
         )  # Return the adjusted record for the report.
 
     def _relocation_problem(self, relocation: Relocation, lost: set[str], head_source: str) -> str | None:
