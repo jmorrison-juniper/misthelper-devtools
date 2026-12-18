@@ -547,6 +547,65 @@ def test_missing_edge_case_detector_infers_optional_annotation() -> None:
     ]  # Optional annotation must require a None test.
 
 
+@pytest.mark.parametrize(
+    ("source", "expected_rules"),
+    [
+        (  # A callable parameter takes no collection, numeric, or None obligation from its nested types.
+            "def select_devices(resolve: Callable[[str, tuple[int, ...]], tuple[int, ...]]):\n"
+            "    return resolve('site', ())\n"
+            "\n"
+            "def test_select_devices():\n"
+            "    assert select_devices(lambda site, devices: devices) == ()\n",
+            [],
+        ),
+        (  # A None return type does not make a callable parameter optional.
+            "def run_callback(callback: Callable[[str], None]):\n"
+            "    callback('done')\n"
+            "\n"
+            "def test_run_callback():\n"
+            "    assert run_callback(lambda message: None) is None\n",
+            [],
+        ),
+        (  # A quoted callable annotation is classified by its outer type, as an unquoted one is.
+            "def select_devices(resolve: 'Callable[[str, tuple[int, ...]], tuple[int, ...]]'):\n"
+            "    return resolve('site', ())\n"
+            "\n"
+            "def test_select_devices():\n"
+            "    assert select_devices(lambda site, devices: devices) == ()\n",
+            [],
+        ),
+        (  # An outer tuple of callables is still a collection, so it keeps its empty-input obligation.
+            "def run_handlers(handlers: tuple[Callable[[str], None], ...]):\n"
+            "    for handler in handlers:\n"
+            "        handler('done')\n"
+            "\n"
+            "def test_run_handlers():\n"
+            "    assert run_handlers((lambda message: None,)) is None\n",
+            ["missing_ec_empty_input"],
+        ),
+        (  # A real tuple parameter still needs an empty-input test.
+            "def count_names(names: tuple[str, ...]):\n"
+            "    return len(names)\n"
+            "\n"
+            "def test_count_names():\n"
+            "    assert count_names(('alpha',)) == 1\n",
+            ["missing_ec_empty_input"],
+        ),
+    ],
+)
+def test_missing_edge_case_detector_classifies_callable_annotations_by_outer_type(
+    source: str,
+    expected_rules: list[str],
+) -> None:
+    """MissingEdgeCaseDetector must classify a Callable parameter by its outer type only."""
+    from misthelper_devtools.test_quality_analyzer.detection.missing_edge_case import MissingEdgeCaseDetector
+
+    tree = ast.parse(source)  # Parse the synthetic SUT and its test module.
+    detector = MissingEdgeCaseDetector()  # Use a fresh detector for isolated state.
+    findings = detector.detect(Path("test_callable_annotation.py"), tree, source)  # Run the detector on the module.
+    assert [finding.rule_id for finding in findings] == expected_rules  # Compare rule identifiers in report order.
+
+
 def test_missing_edge_case_detector_trusts_string_annotation_over_value_name() -> None:
     """MissingEdgeCaseDetector must not infer a numeric domain from typed text."""
     from misthelper_devtools.test_quality_analyzer.detection.missing_edge_case import MissingEdgeCaseDetector

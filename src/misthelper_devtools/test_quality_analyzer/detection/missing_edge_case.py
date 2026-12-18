@@ -17,6 +17,7 @@ Sub-rules:
 from __future__ import annotations  # Postponed annotations keep runtime imports small.
 
 import ast  # Parse and inspect test modules without executing them.
+import copy  # Copy annotation trees before rewriting, so the cached source tree stays intact.
 import logging  # Record detector actions for local and CI diagnosis.
 from dataclasses import dataclass  # Store inferred domains and coverage as clear records.
 from pathlib import Path  # Resolve repository-relative source paths safely.
@@ -177,6 +178,31 @@ class EdgeCaseCoverage:
         return self.requires_empty_input or self.requires_numeric_edges or self.requires_none_input  # Scope proof.
 
 
+class CallableSignatureCollapser(ast.NodeTransformer):
+    """Reduce each Callable annotation to its name, so nested types do not describe the parameter."""
+
+    def visit_Subscript(self, node: ast.Subscript) -> ast.AST:  # Rewrite callable signatures only.
+        if self._names_callable(node.value):  # Callable[...] is the outer type of the parameter.
+            return ast.Name(id="Callable", ctx=ast.Load())  # Drop the nested argument and return types.
+        return self.generic_visit(node)  # Other subscripts keep their outer and nested names.
+
+    def visit_Constant(self, node: ast.Constant) -> ast.AST:  # Quoted annotations hold the same types as text.
+        if not isinstance(node.value, str):  # Only string constants can hold a forward reference.
+            return node  # Other constants keep their value.
+        try:
+            parsed = ast.parse(node.value.strip(), mode="eval").body  # Read the forward reference as an expression.
+        except (SyntaxError, ValueError):  # Text that is not an expression keeps its original value.
+            return node  # Leave arbitrary strings unchanged.
+        return ast.Constant(value=ast.unparse(self.visit(parsed)))  # Store the rewritten annotation text.
+
+    @staticmethod
+    def _names_callable(node: ast.expr) -> bool:
+        """Return True when an annotation head is the Callable name, bare or qualified."""
+        if isinstance(node, ast.Name):  # Bare name such as `Callable`.
+            return node.id == "Callable"  # Match the exact typing name.
+        return isinstance(node, ast.Attribute) and node.attr == "Callable"  # Qualified name such as `typing.Callable`.
+
+
 class EdgeCaseApplicabilityInferer:
     """Infer edge-case domains from source-under-test signatures."""
 
@@ -320,11 +346,17 @@ class EdgeCaseApplicabilityInferer:
         return lowered in _HTTP_STATUS_KEYWORDS or "status" in parts  # Any status token suppresses numeric scope.
 
     def _domain_from_annotation(self, annotation: ast.expr | None) -> EdgeCaseDomain:
-        text = ast.unparse(annotation) if annotation is not None else ""  # Convert annotation to comparable text.
+        text = self._annotation_text(annotation) if annotation is not None else ""  # Outer type text only.
         optional = "None" in text or "Optional" in text  # Optional syntax requires a None edge case.
         numeric = any(token in text for token in _NUMERIC_TYPES)  # Numeric type names require numeric edge cases.
         collection = any(token in text for token in _COLLECTION_TYPES)  # Container type names require empty input.
         return EdgeCaseDomain(numeric=numeric, collection=collection, optional=optional)  # Return annotation domains.
+
+    @staticmethod
+    def _annotation_text(annotation: ast.expr) -> str:
+        """Return annotation text in which each Callable signature is reduced to its name."""
+        collapsed = CallableSignatureCollapser().visit(copy.deepcopy(annotation))  # Rewrite a copy, not the source.
+        return ast.unparse(collapsed)  # Keep the outer type text for the substring rules.
 
     def _domain_from_default(self, default: ast.expr | None) -> EdgeCaseDomain:
         if default is None:  # No default gives no domain proof.
