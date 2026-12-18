@@ -129,7 +129,7 @@ Five module-level detectors register themselves with `DetectorRegistry` on impor
 | `detection/weak_assertion.py` | `weak_assertion` | Bare asserts, `is not None`, echo mocks, `pytest.raises(Exception)`. |
 | `detection/tautological.py` | `tautological` | Assertions that can never fail (e.g. `assert 1 == 1`). |
 | `detection/missing_failure_mode.py` | `missing_failure_mode` | Happy-path-only tests missing error/exception coverage. |
-| `detection/missing_edge_case.py` | `missing_edge_case` | Heuristic — no zero, empty, or negative test inputs. |
+| `detection/missing_edge_case.py` | `missing_edge_case` | Heuristic — no zero, empty, negative, or None test inputs for a source parameter. |
 
 ### Unittest assertions
 
