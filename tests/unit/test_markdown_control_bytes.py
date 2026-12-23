@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import shutil
+import subprocess
 from pathlib import Path
+from threading import Barrier
 
-from misthelper_devtools.markdown_control_bytes import MarkdownControlByteScanner
+import pytest
+
+from misthelper_devtools.markdown_control_bytes import ControlByteFinding, MarkdownControlByteScanner
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]  # Anchor scans at the checkout, not the pytest cwd.
 
@@ -25,6 +29,52 @@ class ControlByteGuardWorkspace:
 
 class TestMarkdownControlBytes:
     """Verify that the guard measures files and reports bad control bytes."""
+
+    @pytest.fixture
+    def tracked_pair(self, tmp_path: Path) -> tuple[Path, Path]:
+        """Stage two clean files so the tests can change only the working tree."""
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True, timeout=30)
+        first, second = tmp_path / "a guide.md", tmp_path / "b\u00e9.md"  # Git can quote the second name.
+        for path in (first, second):
+            path.write_bytes(b"clean\n")
+        subprocess.run(["git", "add", "--", first.name, second.name], cwd=tmp_path, check=True, timeout=30)
+        return first, second
+
+    def test_tracked_edits_keep_path_order_and_byte_offsets(self, tracked_pair: tuple[Path, Path]) -> None:
+        """Read unstaged bytes without text conversion or untracked input."""
+        first, second = tracked_pair
+        second.write_bytes(b"\x7f\x00")
+        first.write_bytes(b"\xc3\xa9\t\r\n\x0b\x1f")
+        (first.parent / "untracked.md").write_bytes(b"\x01")
+        report = MarkdownControlByteScanner().scan_repository(first.parent)
+        assert report.checked_count == 2, report.summary()
+        assert report.findings == (
+            ControlByteFinding(first, ((5, 0x0B), (6, 0x1F))),
+            ControlByteFinding(second, ((0, 0x7F), (1, 0x00))),
+        ), report.summary()
+
+    def test_missing_tracked_file_stops_scan(self, tracked_pair: tuple[Path, Path]) -> None:
+        """A missing input must not reduce the count and produce a clean report."""
+        first, _ = tracked_pair
+        first.unlink()
+        with pytest.raises(FileNotFoundError) as error:
+            MarkdownControlByteScanner().scan_repository(first.parent)
+        assert error.value.filename == str(first)
+
+    def test_tracked_reads_overlap(self, tracked_pair: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+        """Require two concurrent reads without a machine-specific speed target."""
+        rendezvous = Barrier(2, timeout=5)
+        read_bytes = Path.read_bytes
+
+        def read_together(path: Path) -> bytes:
+            """Hold the first read until the second starts."""
+            rendezvous.wait()
+            return read_bytes(path)
+
+        monkeypatch.setattr(Path, "read_bytes", read_together)
+        report = MarkdownControlByteScanner().scan_repository(tracked_pair[0].parent)
+        assert report.checked_count == 2, report.summary()
+        assert not report.findings, report.summary()
 
     def test_tracked_markdown_has_no_disallowed_control_bytes(self) -> None:
         report = MarkdownControlByteScanner().scan_repository(REPOSITORY_ROOT)  # Measure tracked Markdown files.

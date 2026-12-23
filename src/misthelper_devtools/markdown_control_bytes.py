@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import re
 import subprocess  # nosec B404  # WHY: run one fixed git command, never a shell.
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
 ALLOWED_CONTROL_BYTES = frozenset({0x09, 0x0A, 0x0D})  # Permit tab, newline, and carriage return only.
 DISALLOWED_CONTROL_BYTES = frozenset(range(0x20)) - ALLOWED_CONTROL_BYTES | {0x7F}  # Reject hidden controls.
+_CONTROL_BYTE = re.compile(b"[" + re.escape(bytes(DISALLOWED_CONTROL_BYTES)) + b"]")
 
 
 @dataclass(frozen=True)
@@ -48,10 +52,19 @@ class MarkdownControlByteScanner:
     )  # Exclude tool, dependency, and cache trees from fallback walks.
 
     def scan_repository(self, repo_root: Path) -> ControlByteScanReport:
+        """Read tracked files in parallel and report findings in path order."""
         root = repo_root.resolve()  # Normalize the checkout path before file discovery.
-        files = self._tracked_markdown_files(root)  # Prefer the tracked file list for exact repository coverage.
-        findings = tuple(finding for path in files if (finding := self._scan_file(path)) is not None)  # Scan files.
-        return ControlByteScanReport(len(files), findings)  # Return counts and exact byte offsets.
+        logging.info("Scan tracked Markdown files in %s.", root)
+        try:
+            files = self._tracked_markdown_files(root)
+            with ThreadPoolExecutor(max_workers=8) as readers:  # Limit simultaneous working-tree reads.
+                results = readers.map(self._scan_file, files)  # Preserve path order even if reads finish out of order.
+                findings = tuple(finding for finding in results if finding is not None)
+        except (OSError, subprocess.SubprocessError):
+            logging.exception("Cannot scan tracked Markdown files in %s.", root)
+            raise
+        logging.debug("Checked %d Markdown files. Found %d affected files.", len(files), len(findings))
+        return ControlByteScanReport(len(files), findings)
 
     def scan_roots(self, roots: tuple[Path, ...]) -> ControlByteScanReport:
         files = tuple(self._markdown_files(roots))  # Materialize the file list so zero scans are detectable.
@@ -59,7 +72,8 @@ class MarkdownControlByteScanner:
         return ControlByteScanReport(len(files), findings)  # Return counts and exact byte offsets.
 
     def _tracked_markdown_files(self, repo_root: Path) -> tuple[Path, ...]:
-        command = ("git", "ls-files", "*.md")  # Ask Git for tracked Markdown files only.
+        """Get unquoted paths from Git and let the read expose any missing input."""
+        command = ("git", "ls-files", "-z", "--", "*.md")  # NUL separates names without Git quoting.
         environment = os.environ.copy()  # Start from the current environment so Git can find its configuration.
         environment.pop("GIT_DIR", None)  # Ignore test-modified Git state that points outside this checkout.
         environment.pop("GIT_WORK_TREE", None)  # Let Git derive the work tree from the repository path.
@@ -68,12 +82,11 @@ class MarkdownControlByteScanner:
             cwd=repo_root,
             env=environment,
             capture_output=True,
-            text=True,
             check=True,
             timeout=30,
         )  # Run without a shell so no escape sequence can execute.
-        paths = [repo_root / line for line in result.stdout.splitlines() if line]  # Convert Git paths to Path objects.
-        return tuple(sorted(path for path in paths if path.is_file()))  # Return only files that exist in this checkout.
+        names = os.fsdecode(result.stdout).split("\0")
+        return tuple(sorted(repo_root / name for name in names if name))
 
     def _markdown_files(self, roots: tuple[Path, ...]) -> tuple[Path, ...]:
         files: list[Path] = []  # Accumulate files from every existing skill root.
@@ -95,10 +108,9 @@ class MarkdownControlByteScanner:
         return any(part in self.EXCLUDED_DIRECTORIES for part in path.parts)  # Match excluded directory names.
 
     def _scan_file(self, path: Path) -> ControlByteFinding | None:
+        """Match raw bytes so only offending offsets require Python objects."""
         data = path.read_bytes()  # Read bytes so Python never normalizes control characters.
-        offsets = tuple(
-            (offset, byte) for offset, byte in enumerate(data) if byte in DISALLOWED_CONTROL_BYTES
-        )  # Keep each offending byte and its byte offset.
+        offsets = tuple((match.start(), data[match.start()]) for match in _CONTROL_BYTE.finditer(data))
         if not offsets:  # Return no finding when this file is clean.
             return None  # Keep the report compact for clean files.
         return ControlByteFinding(path, offsets)  # Return exact repair evidence for the bad file.
