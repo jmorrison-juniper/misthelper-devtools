@@ -68,7 +68,28 @@ python -m misthelper_devtools.ste_linter path\to\file.md
 python -m misthelper_devtools.test_quality_analyzer --roots tests
 python -m misthelper_devtools.compliance_analyzer src\
 python -m misthelper_devtools.symbol_diff --base main path\to\file.py
+python -m misthelper_devtools.symbol_diff --base main --relocate _helper=ParserRules path\to\file.py
 ```
+
+The `symbol-diff` exit codes are: 0 for no unaccounted change, 1 for an unaccounted lost or added name or a
+failed declaration, and 2 for an input or usage failure. An input failure covers an unknown revision, an
+unreadable or unparseable file, and a run that names no path. Every run prints `requested N path(s), compared M`.
+A file that the base lacks counts as new only when a listing of the base revision shows that it is absent.
+A failed listing exits 2.
+
+`--relocate NAME=CLASS` accepts one module-level function that moved to a method of `CLASS` in the same
+file. The tool accepts the move only when the base revision defines `NAME` as a module-level `def` or
+`async def`, the head revision defines `CLASS` at module level, the head defines `NAME` as one of its methods,
+and the head no longer defines `NAME` at module level. An assignment or an import of the same name is not a
+function, so it is never a verified move. The report names each accepted move and
+shows `CLASS` as an accounted addition. It checks that the method exists, not that its body is unchanged, so
+method presence does not prove equivalent behavior.
+
+`--add NAME` accepts one new module-level name that the head revision adds, such as an intended import. The
+head must add `NAME`, or the declaration fails as stale. The report shows the name as an accounted addition
+with its reason. A declaration never hides a removal, and an undeclared addition still exits 1.
+
+Each declaration covers its own name only. `--relocate` and `--add` need exactly one path.
 
 Twenty-one tools also install as a command.
 
