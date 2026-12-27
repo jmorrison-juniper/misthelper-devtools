@@ -340,6 +340,16 @@ def test_run_counts_a_new_file_names_as_added(repository: Path, capsys: pytest.C
     assert "added: fresh" in captured  # The added name is reported.
 
 
+def test_run_fails_when_the_base_does_not_parse(repository: Path) -> None:
+    """An unparseable base file is an unreadable input, so the run exits 2 instead of comparing a false set."""
+    _git(repository, "rm", "-q", "module.py")  # Drop the valid seed from the index.
+    (repository / "module.py").write_text("def broken(:\n", encoding="utf-8")  # The committed base is invalid.
+    _git(repository, "add", "module.py")  # Stage the broken base.
+    _git(repository, "commit", "-q", "-m", "broken base")  # Commit the revision that HEAD names.
+    _write_work_tree(repository, "module.py", BASE_MODULE)  # A valid head side.
+    assert SymbolTableComparator(repository_root=repository).run("HEAD", ["module.py"]) == 2  # Fail closed.
+
+
 def test_run_passes_an_empty_new_file(repository: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """A new file with no module-level names is compared and reported clean, not skipped."""
     _write_work_tree(repository, "empty.py", "")  # New and empty.

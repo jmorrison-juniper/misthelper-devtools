@@ -71,19 +71,22 @@ python -m misthelper_devtools.symbol_diff --base main path\to\file.py
 python -m misthelper_devtools.symbol_diff --base main --relocate _helper=ParserRules path\to\file.py
 ```
 
-The `symbol-diff` exit codes are: 0 for no lost or added name, 1 for a lost or added name, and 2 for an
-input or usage failure. An input failure covers an unknown revision, an unreadable or unparseable file, and
-a run that names no path. A file that the base lacks counts as new, and each of its names counts as added.
+The `symbol-diff` exit codes are: 0 for no unaccounted change, 1 for an unaccounted lost or added name or a
+failed declaration, and 2 for an input or usage failure. An input failure covers an unknown revision, an
+unreadable or unparseable file, and a run that names no path. A file that the base lacks counts as new, and
+each of its names counts as added.
+
 `--relocate NAME=CLASS` accepts one module-level function that moved to a method of `CLASS` in the same
-file. The tool accepts the move only when the head revision defines `CLASS` at module level and `NAME` as
-one of its methods, and `NAME` is no longer a module-level name. `--add NAME` accepts one new module-level name that the head revision adds, such as an intended import. The
+file. The tool accepts the move only when the head revision defines `CLASS` at module level, defines `NAME`
+as one of its methods, and no longer defines `NAME` at module level. The report names each accepted move and
+shows `CLASS` as an accounted addition. It checks that the method exists, not that its body is unchanged, so
+method presence does not prove equivalent behavior.
+
+`--add NAME` accepts one new module-level name that the head revision adds, such as an intended import. The
 head must add `NAME`, or the declaration fails as stale. The report shows the name as an accounted addition
-with its reason. An undeclared addition still exits 1, and a declaration never hides a removal. Like
-`--relocate`, it needs exactly one path. Use it for a deliberate dependency, and state the reason in the pull
-request.
-shows `CLASS` as an accounted addition. It checks that the method exists, not that its body is unchanged,
-so method presence does not prove equivalent behavior. Each declaration covers its own name only, and it
-needs exactly one path. An added name that no accepted move explains still exits 1.
+with its reason. A declaration never hides a removal, and an undeclared addition still exits 1.
+
+Each declaration covers its own name only. `--relocate` and `--add` need exactly one path.
 
 Twenty-one tools also install as a command.
 
