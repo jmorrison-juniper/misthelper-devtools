@@ -350,6 +350,105 @@ def test_run_fails_when_the_base_does_not_parse(repository: Path) -> None:
     assert SymbolTableComparator(repository_root=repository).run("HEAD", ["module.py"]) == 2  # Fail closed.
 
 
+def _commit_base(repository: Path, text: str) -> None:
+    """Commit the text as module.py so that HEAD holds it, for a relocation control."""
+    (repository / "module.py").write_text(text, encoding="utf-8")  # The new base content.
+    _git(repository, "add", "module.py")  # Stage the base content.
+    _git(repository, "commit", "-q", "-m", "base variant")  # Commit the base revision that HEAD names.
+
+
+def test_run_states_requested_and_compared_counts_on_success(
+    repository: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A clean run prints the requested and compared counts, so the result shows what was checked."""
+    SymbolTableComparator(repository_root=repository).run("HEAD", ["module.py"])  # One clean comparison.
+    assert "symbol_diff: requested 1 path(s), compared 1" in capsys.readouterr().out  # Counts on success.
+
+
+def test_run_states_requested_and_compared_counts_on_partial_failure(
+    repository: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A run with one unreadable path prints requested 2 and compared 1, and exits 2."""
+    exit_code = SymbolTableComparator(repository_root=repository).run("HEAD", ["module.py", "absent.py"])
+    assert exit_code == 2  # The unreadable path fails the run.
+    assert "symbol_diff: requested 2 path(s), compared 1" in capsys.readouterr().out  # Counts on failure.
+
+
+def test_run_states_zero_compared_when_no_path_is_named(repository: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """An empty path list prints requested 0 and compared 0, and exits 2."""
+    assert SymbolTableComparator(repository_root=repository).run("HEAD", []) == 2  # Zero is never a pass.
+    assert "symbol_diff: requested 0 path(s), compared 0" in capsys.readouterr().out  # Counts stated.
+
+
+def test_run_fails_when_the_path_listing_cannot_be_read(
+    repository: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed git listing is an unreadable base, so it exits 2 and never looks like a new file."""
+    original = SymbolTableComparator._run_git  # Keep the real git call for every other command.
+
+    def failing_listing(self: SymbolTableComparator, arguments: list[str]) -> subprocess.CompletedProcess[str]:
+        """Fail only the presence listing, and pass every other git command through."""
+        if arguments[0] == "ls-tree":  # Only the listing that establishes absence fails.
+            return subprocess.CompletedProcess(arguments, 128, stdout="", stderr="fatal: simulated")
+        return original(self, arguments)  # Every other command runs for real.
+
+    monkeypatch.setattr(SymbolTableComparator, "_run_git", failing_listing)  # Inject the failure.
+    exit_code = SymbolTableComparator(repository_root=repository).run("HEAD", ["module.py"])
+    captured = capsys.readouterr().out  # Read the decision output.
+    assert exit_code == 2  # A failed read is never a clean result.
+    assert "cannot list the paths of HEAD" in captured  # The failed listing is named.
+    assert "is new since" not in captured  # A git error must not become a new file.
+
+
+def test_relocation_rejects_a_moved_assignment(repository: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A module-level assignment is not a function, so a method of the same name is not a verified move."""
+    _commit_base(repository, "_helper = 1\n\n\ndef keep_public(value):\n    return value\n")  # Assignment base.
+    _write_work_tree(
+        repository,
+        "module.py",
+        "class Rules:\n    def _helper(self):\n        return 1\n\n\ndef keep_public(value):\n    return value\n",
+    )  # The same name moved into a method.
+    relocations = (Relocation(name="_helper", destination="Rules"),)  # A declaration for the assignment.
+    exit_code = SymbolTableComparator(repository_root=repository).run("HEAD", ["module.py"], relocations)
+    captured = capsys.readouterr().out  # Read the decision output.
+    assert exit_code == 1  # The unverified move blocks the sweep.
+    assert "lost:  _helper" in captured  # The original loss stays visible.
+    assert "relocation unverified: _helper is not a module-level function in base" in captured  # Reason stated.
+
+
+def test_relocation_rejects_a_moved_import(repository: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A module-level import is not a function, so a method of the same name is not a verified move."""
+    _commit_base(repository, "from os import _helper\n\n\ndef keep_public(value):\n    return value\n")  # Import base.
+    _write_work_tree(
+        repository,
+        "module.py",
+        "class Rules:\n    def _helper(self):\n        return 1\n\n\ndef keep_public(value):\n    return value\n",
+    )  # The same name moved into a method.
+    relocations = (Relocation(name="_helper", destination="Rules"),)  # A declaration for the import.
+    exit_code = SymbolTableComparator(repository_root=repository).run("HEAD", ["module.py"], relocations)
+    captured = capsys.readouterr().out  # Read the decision output.
+    assert exit_code == 1  # The unverified move blocks the sweep.
+    assert "lost:  _helper" in captured  # The original loss stays visible.
+    assert "relocation unverified: _helper is not a module-level function in base" in captured  # Reason stated.
+
+
+def test_relocation_accepts_a_moved_async_function(repository: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """An async def that moves into a method of the same name is a verified move, so the run exits 0."""
+    _commit_base(
+        repository, "async def _helper(value):\n    return value\n\n\ndef keep_public(value):\n    return value\n"
+    )
+    _write_work_tree(
+        repository,
+        "module.py",
+        "class Rules:\n    async def _helper(self, value):\n        return value\n\n\n"
+        "def keep_public(value):\n    return value\n",
+    )  # The async function moved into a method.
+    relocations = (Relocation(name="_helper", destination="Rules"),)  # A declaration for the async function.
+    exit_code = SymbolTableComparator(repository_root=repository).run("HEAD", ["module.py"], relocations)
+    assert exit_code == 0  # A verified async move is accepted.
+    assert "relocated: _helper -> Rules" in capsys.readouterr().out  # The accepted move is named.
+
+
 def test_run_passes_an_empty_new_file(repository: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """A new file with no module-level names is compared and reported clean, not skipped."""
     _write_work_tree(repository, "empty.py", "")  # New and empty.
