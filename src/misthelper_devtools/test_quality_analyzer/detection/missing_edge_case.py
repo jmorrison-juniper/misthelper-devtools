@@ -6,12 +6,16 @@ value, or parameter name. It avoids assertion helpers, mock helpers, factories,
 and HTTP response builders, because their inputs do not describe the source
 under test. It treats `status` and `status_code` as categorical codes.
 
+A call is source under test when it resolves to a repository function or class constructor outside the tests folder.
+A fixture, mock, fake, or test double is not source under test. A literal counts as evidence only for the parameter
+that receives it.
+
 Sub-rules:
 
-- missing_ec_empty_input: any empty container literal `[]`, `{}`, `""`, `b""`.
-- missing_ec_zero_value: the integer literal `0` used as a call argument.
-- missing_ec_negative_value: any negative int literal `-\d+` used as a call argument.
-- missing_ec_none_input: the literal `None` used as a call argument.
+- missing_ec_empty_input: an empty container literal `[]`, `{}`, `""`, `b""` bound to a collection parameter.
+- missing_ec_zero_value: the integer literal `0` bound to a numeric parameter.
+- missing_ec_negative_value: a negative numeric literal `-\d+` bound to a numeric parameter.
+- missing_ec_none_input: the literal `None` bound to an optional parameter.
 """
 
 from __future__ import annotations  # Postponed annotations keep runtime imports small.
@@ -71,6 +75,17 @@ _SUPPORT_CALL_PREFIXES = (  # Helper prefixes usually build fixtures instead of 
     "fixture_",  # Fixture helpers are test support by naming convention.
     "make_",  # Factory helpers create fixture data.
     "sample_",  # Sample helpers create fixture data.
+)
+
+_FIXTURE_CLASS_MARKERS = (  # Class name parts that mark a fixture, mock, fake, or builder class.
+    "Builder",  # Builders create fixture objects.
+    "Dummy",  # Dummy objects stand in for real collaborators.
+    "Factory",  # Factories create fixture objects.
+    "Fake",  # Fake classes are test doubles.
+    "Fixture",  # Fixture classes build test state.
+    "Mock",  # Mock classes are test doubles.
+    "Sample",  # Sample classes build example data.
+    "Stub",  # Stub classes are test doubles.
 )
 
 _HTTP_STATUS_KEYWORDS = frozenset({"status", "status_code"})  # HTTP statuses are categorical codes.
@@ -144,6 +159,14 @@ class EdgeCaseDomain:
 
 
 @dataclass
+class ArgumentBinding:
+    """Pair one call argument with the domain of the source parameter that receives it."""
+
+    value: ast.expr  # Argument expression as written in the test call.
+    domain: EdgeCaseDomain  # Obligations of the parameter that receives the argument.
+
+
+@dataclass
 class SourceSignature:
     """Store inferred domains for one callable source signature."""
 
@@ -190,13 +213,14 @@ class EdgeCaseApplicabilityInferer:
         self._imported_signatures = self._imported_signature_map(tree)  # Support direct source imports.
         self._module_aliases = self._module_alias_map(tree)  # Support module.func call shapes.
 
-    def domains_for_call(self, call: ast.Call) -> list[EdgeCaseDomain]:
-        """Return inferred domains for each argument sent to a source-under-test call."""
+    def bindings_for_call(self, call: ast.Call) -> list[ArgumentBinding]:
+        """Return each argument of a source-under-test call that binds to an applicable parameter domain."""
         signature = self._signature_for_call(call)  # Resolve the target signature if possible.
         if signature is None:  # The detector must infer from the source signature, not from a call guess.
+            _LOGGER.debug("No source signature resolved for call at line %s", call.lineno)  # Explain the skip.
             return []  # Unknown targets stay outside the rule scope.
-        domains = self._domains_from_args(call, signature)  # Bind actual arguments to inferred domains.
-        return [domain for domain in domains if domain.applies]  # Drop arguments outside the rule scope.
+        bindings = self._bindings_from_args(call, signature)  # Bind actual arguments to parameter domains.
+        return [binding for binding in bindings if binding.domain.applies]  # Drop arguments outside the rule scope.
 
     @staticmethod
     def domain_from_name(name: str) -> EdgeCaseDomain:
@@ -210,13 +234,17 @@ class EdgeCaseApplicabilityInferer:
         optional = lowered.startswith("optional_") or lowered.endswith("_or_none")  # Name can signal None support.
         return EdgeCaseDomain(numeric=numeric, collection=collection, optional=optional)  # Return inferred domains.
 
-    def _domains_from_args(self, call: ast.Call, signature: SourceSignature) -> list[EdgeCaseDomain]:
-        domains: list[EdgeCaseDomain] = []  # Accumulate domains in call-argument order.
-        for index, _arg in enumerate(call.args):  # Bind positional arguments by index.
-            domains.append(signature.domain_for(index, None))  # Positional calls need a resolved signature.
+    def _bindings_from_args(self, call: ast.Call, signature: SourceSignature) -> list[ArgumentBinding]:
+        bindings: list[ArgumentBinding] = []  # Keep one binding per argument, in call order.
+        positional_known = True  # Stays False from the first starred argument, which hides later positions.
+        for index, arg in enumerate(call.args):  # Bind positional arguments by their call position.
+            positional_known = positional_known and not isinstance(arg, ast.Starred)  # Starred values shift positions.
+            position = index if positional_known else None  # Unknown positions stay unbound.
+            bindings.append(ArgumentBinding(arg, signature.domain_for(position, None)))  # Bind by position.
         for keyword in call.keywords:  # Bind keyword arguments by source parameter name.
-            domains.append(signature.domain_for(None, keyword.arg))  # Keyword calls use resolved parameter names.
-        return domains  # The caller filters arguments without applicability.
+            domain = signature.domain_for(None, keyword.arg)  # Keyword calls use resolved parameter names.
+            bindings.append(ArgumentBinding(keyword.value, domain))  # Keep the value with its parameter domain.
+        return bindings  # The caller filters arguments without applicability.
 
     def _signature_for_call(self, call: ast.Call) -> SourceSignature | None:
         if isinstance(call.func, ast.Name):  # Plain calls map to local or direct imported symbols.
@@ -240,12 +268,16 @@ class EdgeCaseApplicabilityInferer:
 
     def _allows_local_signatures(self) -> bool:
         """Return True when local definitions can represent fixture source under test."""
-        resolved = (Path.cwd() / self._test_path).resolve()  # Same working-directory base as _repository_root.
+        test_file = Path.cwd() / self._test_path  # Same working-directory base as _repository_root.
+        return not self._is_under_test_tree(test_file)  # Real tests use local functions as helpers.
+
+    def _is_under_test_tree(self, path: Path) -> bool:
+        """Return True when a path lies inside the repository tests folder."""
         try:
-            resolved.relative_to((self._root / "tests").resolve())  # Real tests use local functions as helpers.
-            return False  # Do not infer source-under-test domains from real test helpers.
+            path.resolve().relative_to((self._root / "tests").resolve())  # Compare resolved paths under tests.
         except ValueError:
-            return True  # Analyzer fixtures and synthetic tests can define their source under test locally.
+            return False  # Production and synthetic sources lie outside the tests folder.
+        return True  # Code in the tests folder is test support, not source under test.
 
     def _imported_signature_map(self, tree: ast.Module) -> dict[str, SourceSignature]:
         signatures: dict[str, SourceSignature] = {}  # Build lookup by imported symbol alias.
@@ -271,12 +303,14 @@ class EdgeCaseApplicabilityInferer:
 
     def _signature_from_module(self, module_path: Path | None, symbol: str) -> SourceSignature | None:
         tree = self._source_tree(module_path) if module_path is not None else None  # Parse source module lazily.
-        if tree is None:  # Missing or unparseable modules stay outside inferred scope.
+        if tree is None or module_path is None:  # Missing or unparseable modules stay outside inferred scope.
             return None  # The detector must not guess from unreadable source.
         for node in tree.body:  # Search only top-level public objects.
             if isinstance(node, ast.FunctionDef) and node.name == symbol:  # Direct function import.
                 return self._signature_from_function(node)  # Use the function signature.
             if isinstance(node, ast.ClassDef) and node.name == symbol:  # Class import.
+                if self._is_under_test_tree(module_path):  # Test doubles in the tests folder are not source.
+                    return None  # Keep test-support constructors outside the source-under-test scope.
                 return self._signature_from_class(node)  # Use the constructor signature.
         return None  # Imported symbol is not a supported callable.
 
@@ -290,13 +324,21 @@ class EdgeCaseApplicabilityInferer:
         parameters = list(node.args.posonlyargs) + list(node.args.args)  # Preserve callable parameter order.
         parameters = parameters[1:] if skip_self and parameters else parameters  # Drop `self` for constructors.
         defaults = [None] * (len(parameters) - len(node.args.defaults)) + list(node.args.defaults)  # Align defaults.
-        domains = [  # Infer each parameter domain from the aligned parameter and default.
-            self._domain_from_parameter(param, default) for param, default in zip(parameters, defaults, strict=False)
-        ]
+        domains = self._domains_for_parameters(parameters, defaults)  # Infer each positional parameter domain.
+        keyword_only = list(node.args.kwonlyargs)  # Keyword-only parameters bind only by name.
+        keyword_only_domains = self._domains_for_parameters(keyword_only, list(node.args.kw_defaults))  # Name-only.
         keyword_domains = {  # Build a keyword map for calls that name arguments.
-            param.arg: domain for param, domain in zip(parameters, domains, strict=False)
+            param.arg: domain
+            for param, domain in zip(parameters + keyword_only, domains + keyword_only_domains, strict=False)
         }
         return SourceSignature(tuple(domains), keyword_domains)  # Return both positional and keyword views.
+
+    def _domains_for_parameters(
+        self, parameters: list[ast.arg], defaults: list[ast.expr | None]
+    ) -> list[EdgeCaseDomain]:
+        return [  # Infer each parameter domain from the aligned parameter and default.
+            self._domain_from_parameter(param, default) for param, default in zip(parameters, defaults, strict=False)
+        ]
 
     def _domain_from_parameter(self, parameter: ast.arg, default: ast.expr | None) -> EdgeCaseDomain:
         if self._is_status_parameter(parameter.arg):  # Status parameters are categorical, even with int annotation.
@@ -398,7 +440,7 @@ class MissingEdgeCaseDetector:
         coverage = EdgeCaseCoverage()  # Accumulate coverage across all tests in the file.
         inferer = EdgeCaseApplicabilityInferer(test_path, tree)  # Resolve source signatures once per file.
         for call in self._collect_source_under_test_calls(tree):  # Inspect only non-support calls in test functions.
-            self._record_call_coverage(call, inferer.domains_for_call(call), coverage)  # Merge call evidence.
+            self._record_call_coverage(inferer.bindings_for_call(call), coverage)  # Merge bound-argument evidence.
         return coverage  # The caller decides whether missing coverage is a finding.
 
     def _collect_source_under_test_calls(self, tree: ast.Module) -> list[ast.Call]:
@@ -439,62 +481,62 @@ class MissingEdgeCaseDetector:
     def _is_support_call_name(self, call_name: str) -> bool:
         if call_name in _SUPPORT_CALL_NAMES:  # Exact helper names are not source-under-test calls.
             return True  # Preserve the known-noise exclusion.
-        if call_name[:1].isupper():  # Class constructors in tests usually build fixtures or services.
-            return True  # Preserve constructor setup outside edge-case scope.
+        if self._is_fixture_class_name(call_name):  # Fixture, mock, and fake constructors build test state.
+            return True  # Keep them out of scope even when source defines a class with the same name.
         return call_name.startswith(_SUPPORT_CALL_PREFIXES)  # Naming conventions catch fixture helpers.
+
+    @staticmethod
+    def _is_fixture_class_name(call_name: str) -> bool:
+        """Return True when a capitalized name marks a fixture, mock, fake, or builder class."""
+        if not call_name[:1].isupper():  # Lowercase calls are functions, not class constructors.
+            return False  # Functions keep the signature-based scope.
+        return call_name.startswith(_FIXTURE_CLASS_MARKERS) or call_name.endswith(_FIXTURE_CLASS_MARKERS)  # Name match.
 
     def _record_call_coverage(
         self,
-        call: ast.Call,  # Candidate source-under-test call.
-        domains: list[EdgeCaseDomain],  # Domains inferred for each call argument.
+        bindings: list[ArgumentBinding],  # Arguments bound to applicable source parameter domains.
         coverage: EdgeCaseCoverage,  # File-level coverage accumulator.
     ) -> None:
-        if not domains:  # A call without inferred domains is outside the rule scope.
-            return  # Do not let literal values alone create applicability.
-        coverage.requires_numeric_edges |= any(domain.numeric for domain in domains)  # Numeric domain obligation.
-        coverage.requires_empty_input |= any(domain.collection for domain in domains)  # Collection domain obligation.
-        coverage.requires_none_input |= any(domain.optional for domain in domains)  # Optional domain obligation.
-        coverage.has_empty_input |= self._has_empty_container_arg(call)  # Record empty-input evidence.
-        coverage.has_zero_value |= self._has_zero_arg(call)  # Record zero-value evidence.
-        coverage.has_negative_value |= self._has_negative_int_arg(call)  # Record negative-value evidence.
-        coverage.has_none_input |= self._has_none_arg(call)  # Record None-input evidence.
+        for binding in bindings:  # Each argument can satisfy only the domain of its own parameter.
+            domain = binding.domain  # Obligations of the parameter that receives this argument.
+            coverage.requires_numeric_edges |= domain.numeric  # Numeric parameter obligation.
+            coverage.requires_empty_input |= domain.collection  # Collection parameter obligation.
+            coverage.requires_none_input |= domain.optional  # Optional parameter obligation.
+            coverage.has_empty_input |= domain.collection and self._is_empty_container(binding.value)  # Empty input.
+            coverage.has_zero_value |= domain.numeric and self._is_zero(binding.value)  # Zero value.
+            coverage.has_negative_value |= domain.numeric and self._is_negative(binding.value)  # Negative value.
+            coverage.has_none_input |= domain.optional and self._is_none(binding.value)  # None input.
 
-    def _call_args(self, call: ast.Call) -> list[ast.expr]:
-        args = list(call.args)  # Copy positional arguments before keyword values are appended.
-        args.extend(keyword.value for keyword in call.keywords)  # Include keyword values in coverage.
-        return args  # Combined argument list for literal checks.
+    @staticmethod
+    def _is_empty_container(node: ast.expr) -> bool:
+        """Return True when a literal is an empty container or an empty string."""
+        if isinstance(node, ast.List | ast.Tuple | ast.Set) and not node.elts:  # Sequence literals use elts.
+            return True  # Empty list, tuple, or set satisfies the collection edge.
+        if isinstance(node, ast.Dict) and not node.keys:  # Dict keys carry emptiness instead of elts.
+            return True  # Empty dict satisfies the collection edge.
+        return isinstance(node, ast.Constant) and node.value in ("", b"")  # Empty text or bytes is collection-like.
 
-    def _has_empty_container_arg(self, call: ast.Call) -> bool:
-        for node in self._call_args(call):  # Check every argument literal.
-            if isinstance(node, ast.List | ast.Tuple | ast.Set) and not node.elts:  # Sequence literals use elts.
-                return True  # Empty list, tuple, or set satisfies the collection edge.
-            if isinstance(node, ast.Dict) and not node.keys:  # Dict keys carry emptiness instead of elts.
-                return True  # Empty dict satisfies the collection edge.
-            if isinstance(node, ast.Constant) and node.value in ("", b""):  # Empty strings are collection-like.
-                return True  # Empty string or bytes satisfies the collection edge.
-        return False  # No empty-input literal reached the source under test.
+    @staticmethod
+    def _is_zero(node: ast.expr) -> bool:
+        """Return True when a literal is numeric zero, excluding booleans."""
+        if not isinstance(node, ast.Constant) or isinstance(node.value, bool):  # Booleans are categorical.
+            return False  # Only numeric constants can be zero.
+        return isinstance(node.value, int | float) and node.value == 0  # Zero satisfies the numeric edge.
 
-    def _has_zero_arg(self, call: ast.Call) -> bool:
-        for node in self._call_args(call):  # Check every argument literal.
-            if isinstance(node, ast.Constant) and isinstance(node.value, int | float):  # Numeric literals include bool.
-                if not isinstance(node.value, bool) and node.value == 0:  # Boolean false is categorical.
-                    return True  # Zero satisfies the numeric edge.
-        return False  # No zero literal reached the source under test.
+    @staticmethod
+    def _is_negative(node: ast.expr) -> bool:
+        """Return True when a unary minus applies to a numeric literal of at least one."""
+        if not (isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub)):  # Negative literals use unary minus.
+            return False  # Other expressions are not negative literals.
+        operand = node.operand  # Read the literal behind the minus sign.
+        if not isinstance(operand, ast.Constant) or isinstance(operand.value, bool):  # Booleans are categorical.
+            return False  # Only numeric constants can be negative literals.
+        return isinstance(operand.value, int | float) and operand.value >= 1  # Negative numeric literal.
 
-    def _has_negative_int_arg(self, call: ast.Call) -> bool:
-        for node in self._call_args(call):  # Check every argument literal.
-            if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):  # Negative literals use unary minus.
-                operand = node.operand  # Read the literal behind the minus sign.
-                if isinstance(operand, ast.Constant) and isinstance(operand.value, int | float):  # Confirm number.
-                    if not isinstance(operand.value, bool) and operand.value >= 1:  # Exclude boolean values.
-                        return True  # Negative integer satisfies the numeric edge.
-        return False  # No negative integer reached the source under test.
-
-    def _has_none_arg(self, call: ast.Call) -> bool:
-        for node in self._call_args(call):  # Check every argument literal.
-            if isinstance(node, ast.Constant) and node.value is None:  # Match explicit None only.
-                return True  # None satisfies the optional edge.
-        return False  # No None literal reached the source under test.
+    @staticmethod
+    def _is_none(node: ast.expr) -> bool:
+        """Return True when a literal is the None constant."""
+        return isinstance(node, ast.Constant) and node.value is None  # Match explicit None only.
 
     def _findings_for_coverage(self, posix: str, coverage: EdgeCaseCoverage) -> list[Finding]:
         findings: list[Finding] = []  # Accumulate uncovered edge cases in stable order.
